@@ -4,35 +4,86 @@
     "issue": "修复用户注册时邮箱为空导致的异常",
     "repo": "fixtures/user-service",
     "test_command": "pytest tests/test_user.py",
-    "expected_files": ["user/service.py"]
+    "expected_files": [
+      "user/service.py"
+    ]
   },
   {
     "id": "codepilot-002",
     "issue": "为订单金额增加非负校验",
     "repo": "fixtures/order-service",
     "test_command": "pytest tests/test_order.py",
-    "expected_files": ["order/service.py"]
+    "expected_files": [
+      "order/service.py"
+    ]
   },
   {
     "id": "codepilot-003",
     "issue": "修复分页参数为零时的边界错误",
     "repo": "fixtures/paging-service",
     "test_command": "pytest tests/test_paging.py",
-    "expected_files": ["paging/service.py"]
+    "expected_files": [
+      "paging/service.py"
+    ]
   },
   {
     "id": "codepilot-004",
     "issue": "修复邮箱规范化函数对 None 输入的处理",
     "repo": "fixtures/user-service",
     "test_command": "pytest tests/test_user.py",
-    "expected_files": ["user/service.py"],
-    "metadata": {"variant": "nullable-email"}
+    "expected_files": [
+      "user/service.py"
+    ],
+    "metadata": {
+      "variant": "nullable-email"
+    }
   },
   {
     "id": "codepilot-005",
     "issue": "修复订单金额为负数时仍然被接受的问题",
     "repo": "fixtures/order-service",
     "test_command": "pytest tests/test_order.py",
-    "expected_files": ["order/service.py"]
+    "expected_files": [
+      "order/service.py"
+    ]
+  },
+  {
+    "id": "codepilot-006",
+    "issue": "分页参数校验不完整：第一次补丁后测试仍失败，需要根据失败输出追加第二个补丁",
+    "repo": "fixtures/paging-service",
+    "test_command": "pytest tests/test_paging.py",
+    "expected_files": [
+      "paging/service.py"
+    ],
+    "metadata": {
+      "variant": "two-round-fix"
+    }
+  },
+  {
+    "id": "codepilot-007",
+    "issue": "为折扣计算增加 0–100 的百分比范围校验",
+    "repo": "fixtures/cart-service",
+    "test_command": "pytest tests/test_cart.py",
+    "expected_files": [
+      "cart/service.py"
+    ]
+  },
+  {
+    "id": "codepilot-008",
+    "issue": "修复文本截断后长度超过上限的问题",
+    "repo": "fixtures/text-service",
+    "test_command": "pytest tests/test_text.py",
+    "expected_files": [
+      "text/service.py"
+    ]
+  },
+  {
+    "id": "codepilot-009",
+    "issue": "空列表求平均值时应抛出明确的 ValueError",
+    "repo": "fixtures/stats-service",
+    "test_command": "pytest tests/test_stats.py",
+    "expected_files": [
+      "stats/service.py"
+    ]
   }
 ]
