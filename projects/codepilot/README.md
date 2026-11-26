@@ -195,11 +195,54 @@ API、Worker 和 Redis 分离运行；`codepilot-data` 保存 SQLite，`codepilo
 | `GET` | `/readyz` | 检查 SQLite 和 Redis 等运行依赖是否就绪 |
 | `POST` | `/v1/runs` | 创建 Agent 运行，可能返回 `waiting_approval` |
 | `GET` | `/v1/approval-sessions/{session_id}` | 查看待审批补丁和审计信息 |
-| `POST` | `/v1/approval-sessions/{session_id}/decision` | 提交批准或拒绝并恢复运行 |
+| `GET` | `/v1/models` | 可选的模型档案（不含密钥） |
+| `POST` | `/v1/tasks/{task_id}/merge` | 把已完成任务的最终 Diff 合并到原仓库（reviewer/admin） |
+| `POST` | `/v1/approval-sessions/{session_id}/decision` | 提交 `approve` / `reject` / `request_changes`（旧的 `{"approved": bool}` 仍兼容）；有任务记录时只落库并返回 `202`，后续执行走任务通道 |
+
+审批决定请求体为 `{"decision": "approve" | "reject" | "request_changes", "comment": "..."}`。`request_changes` 必须填写 `comment`（最长 4000 字）：补丁不会被应用，评论作为工具结果回给模型，模型据此重新提出补丁并再次进入审批；它与“测试失败”共用 `max_attempts` 次数上限。对由 `/v1/tasks` 创建的任务，接口返回 `202` 和任务信息，之后轮询 `GET /v1/tasks/{task_id}` 查看结果，`session_id` 在下一轮审批时会切换；`patch_history` 记录每轮补丁的 diff、审批人、意见、是否应用和测试结果。通过 `/v1/runs` 同步创建的会话仍同步执行并返回 `200`。
+
+默认启用四眼原则：提交任务的主体不能审批自己的补丁（`403`）。本机单人演示可设置 `CODEPILOT_ALLOW_SELF_APPROVAL=1`，或在 `create_app(..., allow_self_approval=True)` 中关闭。
 
 业务请求需要 `X-API-Key`；创建运行和查看会话分别需要 `developer/admin`、`developer/reviewer/admin`，审批决策只允许 `reviewer/admin`。两个写接口都要求 `Idempotency-Key`：相同主体和请求参数会回放第一次结果，复用 Key 但修改参数会返回 `409`。
 
 API 层负责请求校验、鉴权、仓库白名单、幂等和会话编排；模型、工具和审批状态机仍由 CodePilot 核心负责，后续可由 Java Spring Boot 网关调用这些接口。
+
+## 模型切换
+
+除 `.env` 中的默认模型（档案名 `default`）外，可以用 `MODEL_PROFILES`（JSON）或 `MODEL_PROFILES_FILE` 配置多个模型档案，格式见 `.env.example`。档案只保存 `api_key_env`（环境变量名），密钥不会出现在配置、接口或日志里。
+
+- 控制台：提交任务时在“模型”下拉框中选择；任务详情显示所用模型。`GET /v1/models` 返回可选档案（不含密钥）。
+- API：`POST /v1/tasks` 和 `/v1/runs` 接受可选的 `model` 字段；未知名称返回 `400`。同一幂等键更换模型会返回 `409`。
+- 一个任务从头到尾使用同一个模型：审批后的继续执行和重试都沿用提交时的档案。
+- CLI：`python -m codepilot --list-models` 列出档案，`--model NAME` 选择。
+
+## 执行隔离与合并
+
+服务（`server.py` / Worker）默认开启隔离：每次运行把仓库复制到 `CODEPILOT_WORKSPACE_ROOT` 下的临时目录，补丁和测试都只作用在副本上，原仓库不会被改动（`CODEPILOT_ISOLATION=0` 可关闭）。运行结束后记录 `final_diff`（原仓库与副本的差异）并删除副本。
+
+- 任务成功后，reviewer/admin 调用 `POST /v1/tasks/{task_id}/merge`（控制台“合并到仓库”按钮）把最终 Diff 应用到原仓库。原仓库如果在此期间改过相关文件、导致 Diff 不再匹配，合并会整体拒绝且不修改任何文件（`409`）。默认同样适用四眼原则。
+- 多文件补丁原子写入：先写临时文件再整体替换，任一文件失败则全部回退。
+- 测试子进程的环境变量中会剔除名称含 KEY/TOKEN/SECRET/PASSWORD/CREDENTIAL 的变量。
+- `CODEPILOT_TEST_SANDBOX=docker` 让 pytest 在 `--network none --read-only --cap-drop ALL`、内存/CPU/进程数受限的容器中运行（镜像由 `CODEPILOT_TEST_IMAGE` 指定，需自带 pytest 和仓库依赖）。**该模式只有命令构造的单元测试，尚未在真实 Docker 上验证**；默认的本地子进程模式不限制网络和文件访问，不等于防恶意代码沙箱。
+
+## 租约与取消
+
+Worker 认领任务时获得带过期时间的执行租约和递增的 fencing token，并按 `CODEPILOT_LEASE_SECONDS`（默认 60）的 1/3 间隔续租。Worker 循环定期回收租约已过期的任务：补丁尚未改动真实仓库（隔离副本内的改动不算）且不是审批后继续执行的任务会重新排队；其余任务标记为失败并写明 `needs_attention`，由人检查后再重试。已被接管的旧 Worker 在写回结果时会发现租约丢失，结果作废。
+
+取消意图写入 SQLite：API 进程取消正在由其他 Worker 执行的任务时，Worker 的心跳会发现并在下一个检查点（模型调用之间、测试子进程运行期间）停止。
+
+## 上下文预算
+
+`read_file` 支持 `start_line` / `end_line` 只读取一段。发给模型的历史超过 `context_char_budget`（默认 15 万字符）时，较早的工具结果会被截断为摘要（只作用于发送的副本，保存的会话完整）。
+
+## 真实模型评估
+
+```powershell
+$env:PYTHONPATH = "projects\codepilot\src;projects\agentops\src;shared\src"
+python -m codepilot.evaluation --live --model default --output .runtime\eval\deepseek.json
+```
+
+对 9 条固定任务调用真实模型（会产生费用，补丁在临时副本里自动批准），输出每题的成功与否、模型调用数、token、费用和耗时，以及汇总。设置 `CODEPILOT_INPUT_COST_PER_1M` / `CODEPILOT_OUTPUT_COST_PER_1M` 计算费用。**该命令目前只有用替身模型的单元测试，尚未用真实模型运行过，因此没有真实成功率数据。**
 
 ## Docker 启动
 
@@ -212,7 +255,7 @@ docker compose up --build
 
 容器内只允许访问挂载到 `/repos` 的目录，SQLite 数据写入 `/data` 卷；镜像不以 root 用户运行，根文件系统设置为只读。
 
-运行 5 条离线评估任务：
+运行 9 条离线评估任务（含一条“第一个补丁测试失败、第二个补丁修复”的两轮任务）：
 
 ```powershell
 $env:PYTHONPATH = "projects\codepilot\src;projects\agentops\src;shared\src"
@@ -241,4 +284,4 @@ python -m codepilot --repo D:\path\to\repo --issue "修复具体问题"
 
 ## 简历指标
 
-当前 5 条离线任务全部通过，并完成一次 DeepSeek 真实模型冒烟测试；继续记录任务成功率、平均执行步数、工具错误率、延迟和成本，比较不同模型和提示策略。
+当前 9 条离线任务全部通过，并完成一次 DeepSeek 真实模型冒烟测试；继续记录任务成功率、平均执行步数、工具错误率、延迟和成本，比较不同模型和提示策略。

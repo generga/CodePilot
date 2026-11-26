@@ -9,6 +9,7 @@ services:
     environment:
       CODEPILOT_ALLOWED_REPO_ROOTS: /repos
       CODEPILOT_SESSION_DB: /data/approvals.sqlite3
+      CODEPILOT_WORKSPACE_ROOT: /data/workspaces
       CODEPILOT_EXECUTION_MODE: redis
       REDIS_URL: redis://redis:6379/0
     volumes:
@@ -36,6 +37,7 @@ services:
       - .env
     environment:
       CODEPILOT_SESSION_DB: /data/approvals.sqlite3
+      CODEPILOT_WORKSPACE_ROOT: /data/workspaces
       REDIS_URL: redis://redis:6379/0
       CODEPILOT_REDIS_STREAM: codepilot:tasks
       CODEPILOT_REDIS_GROUP: codepilot-workers
