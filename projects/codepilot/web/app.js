@@ -78,6 +78,20 @@ async function refreshMetrics() {
   } catch (_) { /* task controls remain usable when metrics are unavailable */ }
 }
 
+async function loadModels() {
+  const select = $("model-select");
+  if (!apiKey() || select.dataset.loaded === apiKey()) return;
+  try {
+    const result = await request("/v1/models", { headers: headers() });
+    const current = select.value;
+    select.innerHTML = '<option value="">服务器默认</option>' + (result.models || []).map((model) =>
+      `<option value="${escapeHtml(model.name)}">${escapeHtml(model.name)} · ${escapeHtml(model.model || model.provider)}</option>`
+    ).join("");
+    select.value = current;
+    select.dataset.loaded = apiKey();
+  } catch (_) { /* the selector stays on the server default */ }
+}
+
 function statusLabel(status) {
   return {
     pending: "排队中",
@@ -144,7 +158,7 @@ function renderDetail(task) {
     state.detailTaskId = task.task_id;
     state.detailSignatures = {};
   }
-  updateDetailSection("header", [task.task_id, task.issue, task.status, task.repo_path, task.created_by, task.retry_count, task.updated_at], () => {
+  updateDetailSection("header", [task.task_id, task.issue, task.status, task.repo_path, task.created_by, task.retry_count, task.updated_at, task.model_profile], () => {
     $("detail-task-id").textContent = `TASK ${task.task_id.slice(0, 10).toUpperCase()}`;
     $("detail-issue").textContent = task.issue;
     const pill = $("detail-status");
@@ -153,6 +167,7 @@ function renderDetail(task) {
     $("detail-meta").innerHTML = `
       <span>仓库 <strong>${escapeHtml(task.repo_path)}</strong></span>
       <span>创建者 <strong>${escapeHtml(task.created_by)}</strong></span>
+      <span>模型 <strong>${escapeHtml(task.model_profile || "服务器默认")}</strong></span>
       <span>重试次数 <strong>${escapeHtml(task.retry_count ?? 0)}</strong></span>
       <span>更新时间 <strong>${escapeHtml(formatTime(task.updated_at))}</strong></span>
     `;
@@ -160,15 +175,17 @@ function renderDetail(task) {
   updateDetailSection("progress", [task.status], () => renderProgress(task));
   updateDetailSection("attempts", task.attempts || [task], () => renderAttempts(task));
   updateDetailSection("events", task.events || [], () => renderEvents(task));
-  updateDetailSection("actions", [task.status, task.session_id, task.retryable], () => renderActions(task));
-  updateDetailSection("result", [task.relevant_files || [], task.tests_passed, task.test_output, task.patch, task.errors || []], () => {
+  updateDetailSection("actions", [task.status, task.session_id, task.retryable, task.final_diff, task.merged, task.isolated], () => renderActions(task));
+  updateDetailSection("history", task.patch_history || [], () => renderHistory(task));
+  updateDetailSection("result", [task.relevant_files || [], task.tests_passed, task.test_output, task.patch, task.final_diff, task.merged, task.errors || []], () => {
     const files = task.relevant_files || [];
     $("file-count").textContent = files.length;
     $("file-list").innerHTML = files.length ? files.map((file) => `<li>${escapeHtml(file)}</li>`).join("") : "<li>暂无文件</li>";
     $("test-state").textContent = task.tests_passed === true ? "通过" : task.tests_passed === false ? "未通过" : "未运行";
     $("test-state").style.color = task.tests_passed === true ? "var(--success)" : task.tests_passed === false ? "var(--danger)" : "";
     $("test-output").textContent = task.test_output || "等待测试结果";
-    $("diff-output").textContent = task.patch || "暂无待审批补丁";
+    $("diff-output").textContent = task.patch || task.final_diff || "暂无待审批补丁";
+    $("diff-title").textContent = !task.patch && task.final_diff ? (task.merged ? "最终 Diff（已合并）" : "最终 Diff（待合并）") : "Diff";
     const errors = task.errors || [];
     $("error-box").textContent = errors.join("\n");
     $("error-box").classList.toggle("hidden", errors.length === 0);
@@ -215,13 +232,47 @@ function renderAttempts(task) {
   });
 }
 
+function renderHistory(task) {
+  const history = task.patch_history || [];
+  const decisionLabels = {
+    approve: "已批准",
+    reject: "已拒绝",
+    request_changes: "要求修改",
+    auto: "自动通过",
+  };
+  $("history-count").textContent = history.length;
+  $("history-list").innerHTML = history.length ? history.map((entry) => {
+    const decision = entry.decision ? decisionLabels[entry.decision] || entry.decision : "待审批";
+    const tests = entry.tests_passed === true ? "测试通过" : entry.tests_passed === false ? "测试未通过" : "未测试";
+    const applied = entry.applied ? "已应用" : entry.apply_error ? `应用失败：${entry.apply_error}` : "未应用";
+    return `
+      <details class="history-item" ${entry === history[history.length - 1] ? "open" : ""}>
+        <summary>
+          <strong>第 ${escapeHtml(entry.round)} 轮</strong>
+          <span>${escapeHtml(decision)}${entry.decided_by ? ` · ${escapeHtml(entry.decided_by)}` : ""}</span>
+          <span>${escapeHtml(applied)} · ${escapeHtml(tests)}</span>
+        </summary>
+        ${entry.comment ? `<p class="history-comment">审批意见：${escapeHtml(entry.comment)}</p>` : ""}
+        <p class="history-paths">${escapeHtml((entry.paths || []).join(", "))}</p>
+        <pre class="diff-box">${escapeHtml(entry.patch || "")}</pre>
+        ${entry.test_output_tail ? `<pre class="output-box">${escapeHtml(entry.test_output_tail)}</pre>` : ""}
+      </details>`;
+  }).join("") : '<div class="event-empty">暂无补丁</div>';
+}
+
 function renderEvents(task) {
   const events = task.events || [];
   const labels = {
     "task.created": "任务创建",
     "task.started": "开始执行",
     "task.waiting_approval": "等待审批",
-    "approval.resolved": "审批完成",
+    "approval.resolved": "审批决定已记录",
+    "task.resumed": "审批后继续执行",
+    "task.merged": "已合并到仓库",
+    "task.lease_expired": "执行租约过期",
+    "task.requeued": "已重新排队",
+    "task.needs_attention": "需要人工处理",
+    "task.lease_lost": "租约丢失，结果作废",
     "task.retry.requested": "请求重试",
     "task.interrupted": "服务重启中断",
     "task.cancel.requested": "请求取消",
@@ -251,7 +302,12 @@ function renderActions(task) {
   const buttons = [];
   if (task.status === "waiting_approval" && task.session_id) {
     buttons.push('<button class="primary-button" data-action="approve" type="button"><span aria-hidden="true">✓</span> 批准并继续</button>');
+    buttons.push('<button class="secondary-button" data-action="request_changes" type="button"><span aria-hidden="true">✎</span> 要求修改</button>');
     buttons.push('<button class="danger-button" data-action="reject" type="button"><span aria-hidden="true">×</span> 拒绝补丁</button>');
+  }
+  $("review-box").classList.toggle("hidden", !(task.status === "waiting_approval" && task.session_id));
+  if (task.status === "completed" && task.isolated && task.final_diff && !task.merged) {
+    buttons.push('<button class="primary-button" data-action="merge" type="button"><span aria-hidden="true">⇪</span> 合并到仓库</button>');
   }
   if (task.status === "failed" && task.retryable !== false) {
     buttons.push('<button class="primary-button" data-action="retry" type="button"><span aria-hidden="true">↻</span> 重新执行</button>');
@@ -267,13 +323,29 @@ function renderActions(task) {
 
 async function handleAction(action, task) {
   try {
-    if (action === "approve" || action === "reject") {
+    if (action === "approve" || action === "reject" || action === "request_changes") {
+      const comment = $("review-comment").value.trim();
+      if (action === "request_changes" && !comment) {
+        $("form-message").textContent = "要求修改时必须填写审批意见";
+        $("review-comment").focus();
+        return;
+      }
+      // The API records the decision and answers 202; the run continues on the task channel.
       const result = await request(`/v1/approval-sessions/${task.session_id}/decision`, {
         method: "POST",
         headers: { ...headers(approvalKey(), true), "Content-Type": "application/json" },
-        body: JSON.stringify({ approved: action === "approve" }),
+        body: JSON.stringify({ decision: action, comment: comment || null }),
       });
-      mergeTask({ ...task, status: result.status, phase: result.status, patch_applied: result.patch_applied, tests_passed: result.tests_passed, errors: result.errors, final_message: result.final_message });
+      $("review-comment").value = "";
+      mergeTask({ ...task, ...result, attempts: task.attempts, events: task.events });
+      $("form-message").textContent = "审批已提交，任务继续执行中";
+      startPolling();
+    } else if (action === "merge") {
+      const result = await request(`/v1/tasks/${task.task_id}/merge`, { method: "POST", headers: headers(approvalKey(), true) });
+      mergeTask(result);
+      await refreshTask(task.task_id);
+      renderView();
+      $("form-message").textContent = "最终 Diff 已合并到仓库";
     } else if (action === "cancel") {
       const result = await request(`/v1/tasks/${task.task_id}/cancel`, { method: "POST", headers: headers(apiKey(), true) });
       mergeTask(result);
@@ -288,7 +360,9 @@ async function handleAction(action, task) {
       $("form-message").textContent = "重试任务已创建";
     }
   } catch (error) {
-    $("form-message").textContent = error.message;
+    $("form-message").textContent = error.message.includes("cannot review their own")
+      ? "不能审批或合并自己提交的任务，请使用其他审批人的 API Key"
+      : error.message;
   }
 }
 
@@ -329,6 +403,7 @@ async function refreshAll() {
   state.pollingInFlight = true;
   try {
     await checkHealth();
+    await loadModels();
     await refreshMetrics();
     if (!apiKey()) return;
     try {
@@ -371,7 +446,7 @@ $("task-form").addEventListener("submit", async (event) => {
     const task = await request("/v1/tasks", {
       method: "POST",
       headers: { ...headers(apiKey(), true), "Content-Type": "application/json" },
-      body: JSON.stringify({ issue: $("issue").value.trim(), repo_path: $("repo-path").value.trim() }),
+      body: JSON.stringify({ issue: $("issue").value.trim(), repo_path: $("repo-path").value.trim(), model: $("model-select").value || null }),
     });
     sessionStorage.setItem("codepilot-api-key", apiKey());
     state.tasks.set(task.task_id, task);
@@ -387,6 +462,7 @@ $("task-form").addEventListener("submit", async (event) => {
 });
 
 $("refresh-button").addEventListener("click", refreshAll);
+$("api-key").addEventListener("change", loadModels);
 $("copy-diff").addEventListener("click", async () => {
   await navigator.clipboard.writeText($("diff-output").textContent);
   $("form-message").textContent = "Diff 已复制";

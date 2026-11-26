@@ -78,8 +78,11 @@ def test_real_redis_task_approval_and_tests(tmp_path):
                 json={"approved": True},
                 headers={"X-API-Key": "review", "Idempotency-Key": "approve"},
             )
-            assert decision.status_code == 200
-            assert decision.json()["status"] == "completed"
+            assert decision.status_code == 202
+            assert decision.json()["task_id"] == task_id
+            # The API only records the decision; a worker applies it.
+            assert source.read_text(encoding="utf-8") == before
+            assert worker.run_once(block_ms=1) == 1
             assert source.read_text(encoding="utf-8") == after
             assert store.get_task(task_id).status == "completed"
             assert "approval.resolved" in {

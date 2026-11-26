@@ -12,14 +12,14 @@ import json
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
-from fastapi import FastAPI, Header, HTTPException, Query, status
+from fastapi import FastAPI, Header, HTTPException, Query, Response, status
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
 
-from .agent import AgentRun, CodePilotAgent
+from .agent import MAX_REVIEW_COMMENT_CHARS, AgentRun, CodePilotAgent
 from .session_store import (
     IdempotencyConflictError,
     IdempotencyInProgressError,
@@ -50,10 +50,28 @@ class ApiPrincipal:
 class CreateRunRequest(BaseModel):
     issue: str = Field(min_length=1, max_length=4_000)
     repo_path: str = Field(min_length=1, max_length=1_024)
+    # Model profile name from GET /v1/models; omitted selects the server default.
+    model: str | None = Field(default=None, min_length=1, max_length=100)
 
 
 class ApprovalDecisionRequest(BaseModel):
-    approved: bool
+    """A review decision; the legacy ``approved`` boolean is still accepted."""
+
+    decision: Literal["approve", "reject", "request_changes"] | None = None
+    approved: bool | None = None
+    comment: str | None = Field(default=None, max_length=MAX_REVIEW_COMMENT_CHARS)
+
+    @model_validator(mode="after")
+    def _normalize(self) -> ApprovalDecisionRequest:
+        if self.decision is None and self.approved is None:
+            raise ValueError("either decision or approved is required")
+        if self.decision is not None and self.approved is not None:
+            raise ValueError("send either decision or approved, not both")
+        if self.decision is None:
+            self.decision = "approve" if self.approved else "reject"
+        if self.decision == "request_changes" and not (self.comment or "").strip():
+            raise ValueError("request_changes requires a non-empty comment")
+        return self
 
 
 def create_app(
@@ -63,8 +81,15 @@ def create_app(
     allowed_repo_roots: Sequence[str | Path],
     api_keys: Mapping[str, ApiPrincipal],
     task_manager: CodePilotTaskManager | None = None,
+    allow_self_approval: bool = False,
+    model_profiles: Sequence[Mapping[str, str]] = (),
+    default_model: str | None = None,
 ) -> FastAPI:
-    """Build an API application with explicit repository isolation."""
+    """Build an API application with explicit repository isolation.
+
+    By default the principal who submitted a task cannot review its patch
+    (four-eyes principle); ``allow_self_approval`` relaxes that for local demos.
+    """
 
     if not allowed_repo_roots:
         raise ValueError("allowed_repo_roots must not be empty")
@@ -76,6 +101,19 @@ def create_app(
     configured_keys = dict(api_keys)
     if any(not key.strip() for key in configured_keys):
         raise ValueError("API keys must not be empty")
+
+    profile_table = {profile["name"]: dict(profile) for profile in model_profiles}
+
+    def check_model(name: str | None) -> str | None:
+        if name is None:
+            return None
+        if name not in profile_table:
+            raise HTTPException(status_code=400, detail=f"unknown model profile: {name}")
+        return name
+
+    def make_agent(repo: Path, profile: str | None = None) -> CodePilotAgent:
+        # Factories written before model switching only take the repository.
+        return agent_factory(repo) if profile is None else agent_factory(repo, profile)  # type: ignore[call-arg]
 
     app = FastAPI(title="CodePilot API", version="0.1.0")
     web_root = Path(__file__).parents[2] / "web"
@@ -112,6 +150,16 @@ def create_app(
             return JSONResponse(status_code=503, content=payload)
         return payload
 
+    @app.get("/v1/models")
+    def list_models(
+        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+    ) -> dict[str, Any]:
+        _authenticate(x_api_key, configured_keys, _VIEW_ROLES)
+        return {
+            "models": list(profile_table.values()),
+            "default": default_model if default_model in profile_table else None,
+        }
+
     @app.post("/v1/runs", status_code=status.HTTP_200_OK)
     def create_run(
         request: CreateRunRequest,
@@ -122,14 +170,18 @@ def create_app(
         key = _required_idempotency_key(idempotency_key)
         scope = "create-run"
         repo = _resolve_allowed_repo(request.repo_path, roots)
+        profile = check_model(request.model)
         request_hash = _request_hash(
             {"issue": request.issue, "repo_path": str(repo)}
+            | ({"model": profile} if profile else {})
         )
         cached = _begin_idempotent(session_store, scope, key, principal.subject, request_hash)
         if cached is not None:
             return cached
         try:
-            result = agent_factory(repo).run(request.issue, repo, created_by=principal.subject)
+            result = make_agent(repo, profile).run(
+                request.issue, repo, created_by=principal.subject
+            )
         except (NotADirectoryError, ValueError) as exc:
             session_store.release_idempotent(scope=scope, key=key)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
@@ -160,6 +212,9 @@ def create_app(
             "phase": record.state.get("phase", ""),
             "relevant_files": record.state.get("relevant_files", []),
             "patch": record.state.get("patch"),
+            "patch_history": record.state.get("patch_history", []),
+            "decision": record.decision,
+            "comment": record.comment,
             "created_by": record.created_by,
             "resolved_by": record.resolved_by,
             "created_at": record.created_at,
@@ -170,41 +225,87 @@ def create_app(
     def decide_approval(
         session_id: str,
         request: ApprovalDecisionRequest,
+        response: Response,
         x_api_key: str | None = Header(default=None, alias="X-API-Key"),
         idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
     ) -> dict[str, Any]:
         principal = _authenticate(x_api_key, configured_keys, _APPROVE_ROLES)
         key = _required_idempotency_key(idempotency_key)
         scope = f"approval-decision:{session_id}"
-        request_hash = _request_hash({"approved": request.approved})
+        decision = request.decision or "reject"
+        request_hash = _request_hash({"decision": decision, "comment": request.comment})
         cached = _begin_idempotent(session_store, scope, key, principal.subject, request_hash)
         if cached is not None:
+            response.status_code = 202 if "task_id" in cached else 200
             return cached
         record = session_store.get(session_id)
         if record is None:
             session_store.release_idempotent(scope=scope, key=key)
             raise HTTPException(status_code=404, detail="approval session not found")
+        if (
+            not allow_self_approval
+            and record.created_by is not None
+            and record.created_by == principal.subject
+        ):
+            session_store.release_idempotent(scope=scope, key=key)
+            raise HTTPException(
+                status_code=403,
+                detail="the task submitter cannot review their own patch",
+            )
         repo = _resolve_allowed_repo(record.repo_path, roots)
+        task = task_manager.task_for_session(session_id) if task_manager is not None else None
         try:
-            result = agent_factory(repo).resume(session_id)
-            if result.session is None:
-                raise RuntimeError("restored run has no approval session")
-            completed = result.session.approve(request.approved, resolved_by=principal.subject)
-            if task_manager is not None:
-                task_manager.record_approval_result(
+            if task is not None and task_manager is not None:
+                # Record the decision now; the continuation runs on the task channel.
+                session_store.resolve(
                     session_id,
-                    completed,
+                    decision,
                     resolved_by=principal.subject,
+                    comment=request.comment,
                 )
+                agent = (
+                    None
+                    if task_manager.uses_external_queue
+                    else make_agent(repo, task.model_profile)
+                )
+                scheduled = task_manager.schedule_resume(
+                    session_id,
+                    decision=decision,
+                    resolved_by=principal.subject,
+                    comment=request.comment,
+                    agent=agent,
+                )
+                payload = _task_payload(scheduled)
+                response.status_code = status.HTTP_202_ACCEPTED
+            else:
+                result = make_agent(repo).resume(session_id)
+                if result.session is None:
+                    raise RuntimeError("restored run has no approval session")
+                completed = result.session.decide(
+                    decision, resolved_by=principal.subject, comment=request.comment
+                )
+                if task_manager is not None:
+                    task_manager.record_approval_result(
+                        session_id,
+                        completed,
+                        resolved_by=principal.subject,
+                    )
+                payload = _run_payload(completed)
         except (KeyError, ValueError, RuntimeError) as exc:
             session_store.release_idempotent(scope=scope, key=key)
             message = str(exc)
-            code = 409 if "resolved" in message or "already" in message else 400
+            if "could not enqueue task" in message:
+                code = 503
+            elif "resolved" in message or "already" in message:
+                code = 409
+            elif isinstance(exc, KeyError):
+                code = 404
+            else:
+                code = 400
             raise HTTPException(status_code=code, detail=message) from exc
         except (NotADirectoryError, OSError) as exc:
             session_store.release_idempotent(scope=scope, key=key)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
-        payload = _run_payload(completed)
         session_store.finish_idempotent(scope=scope, key=key, response=payload)
         return payload
 
@@ -219,18 +320,22 @@ def create_app(
             raise HTTPException(status_code=503, detail="async task manager is not configured")
         key = _required_idempotency_key(idempotency_key)
         repo = _resolve_allowed_repo(request.repo_path, roots)
+        profile = check_model(request.model)
         scope = "create-task"
-        request_hash = _request_hash({"issue": request.issue, "repo_path": str(repo)})
+        request_hash = _request_hash(
+            {"issue": request.issue, "repo_path": str(repo)} | ({"model": profile} if profile else {})
+        )
         cached = _begin_idempotent(session_store, scope, key, principal.subject, request_hash)
         if cached is not None:
             return cached
         try:
-            agent = None if task_manager.uses_external_queue else agent_factory(repo)
+            agent = None if task_manager.uses_external_queue else make_agent(repo, profile)
             record = task_manager.submit(
                 issue=request.issue,
                 repo_path=repo,
                 created_by=principal.subject,
                 agent=agent,
+                model_profile=profile,
             )
         except (NotADirectoryError, ValueError) as exc:
             session_store.release_idempotent(scope=scope, key=key)
@@ -323,7 +428,11 @@ def create_app(
         if cached is not None:
             return cached
         try:
-            agent = None if task_manager.uses_external_queue else agent_factory(repo)
+            agent = (
+                None
+                if task_manager.uses_external_queue
+                else make_agent(repo, record.model_profile)
+            )
             retried = task_manager.retry(
                 task_id,
                 agent=agent,
@@ -349,6 +458,40 @@ def create_app(
             session_store.release_idempotent(scope=scope, key=key)
             raise HTTPException(status_code=400, detail=str(exc)) from exc
         payload = _task_payload(retried)
+        session_store.finish_idempotent(scope=scope, key=key, response=payload)
+        return payload
+
+    @app.post("/v1/tasks/{task_id}/merge")
+    def merge_task(
+        task_id: str,
+        x_api_key: str | None = Header(default=None, alias="X-API-Key"),
+        idempotency_key: str | None = Header(default=None, alias="Idempotency-Key"),
+    ) -> dict[str, Any]:
+        """Apply the reviewed final diff of an isolated, completed run to the real repository."""
+
+        principal = _authenticate(x_api_key, configured_keys, _APPROVE_ROLES)
+        if task_manager is None:
+            raise HTTPException(status_code=503, detail="async task manager is not configured")
+        record = task_manager.get(task_id)
+        if record is None:
+            raise HTTPException(status_code=404, detail="task not found")
+        if not allow_self_approval and record.created_by == principal.subject:
+            raise HTTPException(status_code=403, detail="the task submitter cannot merge their own change")
+        key = _required_idempotency_key(idempotency_key)
+        scope = f"merge-task:{task_id}"
+        request_hash = _request_hash({"task_id": task_id, "action": "merge"})
+        cached = _begin_idempotent(session_store, scope, key, principal.subject, request_hash)
+        if cached is not None:
+            return cached
+        try:
+            merged = task_manager.merge(task_id, merged_by=principal.subject)
+        except KeyError as exc:
+            session_store.release_idempotent(scope=scope, key=key)
+            raise HTTPException(status_code=404, detail=str(exc)) from exc
+        except RuntimeError as exc:
+            session_store.release_idempotent(scope=scope, key=key)
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
+        payload = _task_payload(merged)
         session_store.finish_idempotent(scope=scope, key=key, response=payload)
         return payload
 
@@ -500,6 +643,7 @@ def _run_payload(result: AgentRun) -> dict[str, Any]:
         "issue": state.issue,
         "relevant_files": list(state.relevant_files),
         "patch": state.patch if not state.patch_applied else None,
+        "patch_history": [dict(entry) for entry in state.patch_history],
         "patch_applied": state.patch_applied,
         "tests_passed": state.tests_passed,
         "test_output": state.test_output,
@@ -525,11 +669,17 @@ def _task_payload(record: Any) -> dict[str, Any]:
         "phase": state.phase.value if state is not None else None,
         "relevant_files": list(state.relevant_files) if state is not None else [],
         "patch": state.patch if state is not None and not state.patch_applied else None,
+        "patch_history": [dict(entry) for entry in state.patch_history] if state is not None else [],
+        "model_profile": getattr(record, "model_profile", None),
+        "isolated": bool(state is not None and (state.workspace_path or state.final_diff)),
+        "final_diff": state.final_diff if state is not None else None,
+        "merged": state.merged if state is not None else False,
         "cancel_requested": record.cancel_event.is_set(),
         "patch_applied": state.patch_applied if state is not None else False,
         "tests_passed": state.tests_passed if state is not None else None,
         "test_output": state.test_output if state is not None else None,
-        "errors": list(state.errors) if state is not None else ([record.error] if record.error else []),
+        "errors": [*(state.errors if state is not None else [])]
+        or ([record.error] if record.error else []),
         "final_message": record.final_message,
         "created_at": record.created_at,
         "updated_at": record.updated_at,

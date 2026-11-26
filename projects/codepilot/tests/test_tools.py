@@ -212,3 +212,50 @@ def test_fixture_patch_and_test_run_end_to_end(tmp_path: Path):
 
     assert result.touched_paths == ("user/service.py",)
     assert test_result.passed is True
+
+
+def test_apply_patch_treats_bare_blank_line_as_context(tmp_path: Path):
+    target = tmp_path / "m.py"
+    target.write_text("a = 1\n\nb = 2\nc = 3\n", encoding="utf-8")
+    # The blank context line has lost its leading space, as model output often does.
+    patch = "--- a/m.py\n+++ b/m.py\n@@ -1,4 +1,4 @@\n a = 1\n\n b = 2\n-c = 3\n+c = 4\n"
+
+    apply_patch(tmp_path, patch, approved=True)
+
+    assert target.read_text(encoding="utf-8") == "a = 1\n\nb = 2\nc = 4\n"
+
+
+def test_apply_patch_rejects_a_patch_without_changes(tmp_path: Path):
+    target = tmp_path / "m.py"
+    target.write_text("a = 1\nb = 2\n", encoding="utf-8")
+    patch = "--- a/m.py\n+++ b/m.py\n@@ -1,2 +1,2 @@\n a = 1\n b = 2\n"
+
+    with pytest.raises(ValueError, match="no change"):
+        apply_patch(tmp_path, patch, approved=True)
+
+
+@pytest.mark.parametrize(
+    "args",
+    [
+        ["--rootdir=/tmp"],
+        ["--basetemp=../x"],
+        ["-p", "evil_plugin"],
+        ["-pevil_plugin"],
+        ["-c", "other.ini"],
+        ["-o", "python_files=*.txt"],
+        ["--junitxml=../report.xml"],
+        ["../outside"],
+        ["tests/../../outside::test_x"],
+    ],
+)
+def test_run_tests_rejects_options_and_paths_that_escape_the_repo(tmp_path: Path, args):
+    with pytest.raises(PermissionError):
+        run_tests(tmp_path, [sys.executable, "-m", "pytest", *args])
+
+
+def test_run_tests_allows_disabling_plugins(tmp_path: Path):
+    (tmp_path / "test_ok.py").write_text("def test_ok():\n    assert True\n", encoding="utf-8")
+
+    result = run_tests(tmp_path, ["pytest", "-q", "-p", "no:cacheprovider", "test_ok.py::test_ok"])
+
+    assert result.passed is True

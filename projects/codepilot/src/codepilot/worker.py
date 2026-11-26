@@ -14,6 +14,7 @@ from agent_shared import Settings, TraceRecorder
 
 from .agent import CodePilotAgent
 from .cli import build_model
+from .server_options import agent_isolation_options
 from .queue import RedisTaskQueue, TaskQueue
 from .session_store import SqliteApprovalSessionStore
 from .task_manager import CodePilotTaskManager, TaskStatus
@@ -67,7 +68,11 @@ class CodePilotWorker:
                     }
                     continue
                 try:
-                    agent = self.agent_factory(record.repo_path)
+                    agent = (
+                        self.agent_factory(record.repo_path)
+                        if record.model_profile is None
+                        else self.agent_factory(record.repo_path, record.model_profile)
+                    )
                 except Exception as exc:  # noqa: BLE001 - worker setup must settle the task
                     self.task_manager.fail_queued(message.task_id, str(exc))
                     acknowledge = True
@@ -103,9 +108,24 @@ class CodePilotWorker:
                     self.queue.ack(message.message_id)
         return processed
 
-    def run_forever(self, stop_event: threading.Event | None = None) -> None:
+    def recover_expired(self) -> list[str]:
+        """Requeue or flag tasks whose worker died, without ever crashing the loop."""
+
+        try:
+            return self.task_manager.recover_expired_tasks()
+        except Exception:  # noqa: BLE001
+            LOGGER.exception("expired-task recovery failed")
+            return []
+
+    def run_forever(
+        self, stop_event: threading.Event | None = None, *, recovery_interval: float = 15.0
+    ) -> None:
         stop_event = stop_event or threading.Event()
+        next_recovery = 0.0
         while not stop_event.is_set():
+            if time.monotonic() >= next_recovery:
+                self.recover_expired()
+                next_recovery = time.monotonic() + recovery_interval
             self.run_once()
 
 
@@ -124,17 +144,19 @@ def build_worker() -> CodePilotWorker:
         store=store,
         queue=queue,
         recover_pending=True,
+        lease_seconds=float(os.environ.get("CODEPILOT_LEASE_SECONDS", "60")),
         input_cost_per_million=float(os.environ.get("CODEPILOT_INPUT_COST_PER_1M", "0")),
         output_cost_per_million=float(os.environ.get("CODEPILOT_OUTPUT_COST_PER_1M", "0")),
     )
 
-    def agent_factory(repo: Path) -> CodePilotAgent:
+    def agent_factory(repo: Path, profile: str | None = None) -> CodePilotAgent:
         trace = TraceRecorder()
-        trace.record("worker.agent.created", project="codepilot", repo=str(repo))
+        trace.record("worker.agent.created", project="codepilot", repo=str(repo), model=profile)
         return CodePilotAgent(
-            build_model(settings, repo, offline=False),
+            build_model(settings, repo, offline=False, profile=profile),
             trace=trace,
             session_store=store,
+            **agent_isolation_options(),
         )
 
     return CodePilotWorker(

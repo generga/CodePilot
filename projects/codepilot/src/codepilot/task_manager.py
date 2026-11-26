@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import logging
+import os
+import socket
 import threading
 import uuid
 from concurrent.futures import Future, ThreadPoolExecutor
@@ -21,6 +24,9 @@ from .session_store import (
     state_to_dict,
 )
 from .state import CodePilotPhase, CodePilotState
+from .workspace import merge_final_diff, remove_workspace
+
+LOGGER = logging.getLogger(__name__)
 
 
 class TaskStatus(StrEnum):
@@ -45,6 +51,11 @@ class TaskRecord:
     result: AgentRun | None = None
     error: str | None = None
     approval_session_id: str | None = None
+    # Set while a recorded review decision waits for a worker to continue the run.
+    resume_session_id: str | None = None
+    # Name of the model profile chosen at submission (None = server default).
+    model_profile: str | None = None
+    fencing_token: int = 0
     final_message: str = ""
     created_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
     updated_at: str = field(default_factory=lambda: datetime.now(UTC).isoformat())
@@ -66,7 +77,11 @@ class CodePilotTaskManager:
         recover_pending: bool | None = None,
         input_cost_per_million: float = 0.0,
         output_cost_per_million: float = 0.0,
+        lease_seconds: float = 60.0,
+        owner_id: str | None = None,
     ) -> None:
+        if lease_seconds <= 0:
+            raise ValueError("lease_seconds must be positive")
         if max_workers <= 0:
             raise ValueError("max_workers must be positive")
         if input_cost_per_million < 0 or output_cost_per_million < 0:
@@ -78,6 +93,9 @@ class CodePilotTaskManager:
         self._store = store
         self._queue = queue
         self._recover_pending = queue is not None if recover_pending is None else recover_pending
+        self._lease_seconds = lease_seconds
+        self._owner_id = owner_id or f"{socket.gethostname()}:{os.getpid()}:{uuid.uuid4().hex[:8]}"
+        self._lease_lost: set[str] = set()
         self._input_cost_per_million = input_cost_per_million
         self._output_cost_per_million = output_cost_per_million
         if store is not None:
@@ -107,6 +125,7 @@ class CodePilotTaskManager:
         repo_path: str | Path,
         created_by: str,
         agent: CodePilotAgent | None = None,
+        model_profile: str | None = None,
     ) -> TaskRecord:
         if not issue.strip():
             raise ValueError("issue must not be empty")
@@ -120,6 +139,7 @@ class CodePilotTaskManager:
             issue=issue,
             repo_path=repo,
             created_by=created_by,
+            model_profile=model_profile,
         )
         record.metrics = TaskMetrics(record.task_id, record.status.value, record.created_at)
         with self._lock:
@@ -162,6 +182,7 @@ class CodePilotTaskManager:
                 created_by=record.created_by,
                 retry_count=record.retry_count + 1,
                 parent_task_id=record.task_id,
+                model_profile=record.model_profile,
             )
             retry.metrics = TaskMetrics(retry.task_id, retry.status.value, retry.created_at)
             self._persist(retry)
@@ -293,15 +314,24 @@ class CodePilotTaskManager:
             record = self.get(task_id)
             if record is None or record.status != TaskStatus.PENDING:
                 return False
-            if not self._store.claim_task(task_id):
+            if not self._store.claim_task(
+                task_id, owner_id=self._owner_id, lease_seconds=self._lease_seconds
+            ):
                 return False
+            claimed = self._store.get_task(task_id)
+            record.fencing_token = claimed.fencing_token if claimed is not None else 0
+            self._lease_lost.discard(task_id)
             self._owned_tasks.add(task_id)
             record.status = TaskStatus.RUNNING
             _touch(record)
             self._mark_started(record)
             self._persist(record)
             self._persist_metrics(record)
-            self._emit_event(record, "task.started", actor="worker")
+            self._emit_event(
+                record,
+                "task.resumed" if record.resume_session_id else "task.started",
+                actor="worker",
+            )
             return True
 
     def execute_queued(self, task_id: str, *, agent: CodePilotAgent) -> bool:
@@ -317,12 +347,175 @@ class CodePilotTaskManager:
         record = self.get(task_id)
         if record is None or record.status != TaskStatus.RUNNING:
             return False
+        stop, beat = self._start_heartbeat(record)
         try:
             self._execute(record, agent, claimed=True)
         finally:
+            stop.set()
+            beat.join(timeout=5)
             with self._lock:
+                if task_id not in self._lease_lost and self._store is not None:
+                    try:
+                        self._store.release_lease(
+                            task_id, owner_id=self._owner_id, fencing_token=record.fencing_token
+                        )
+                    except RuntimeError:
+                        LOGGER.exception("could not release task lease", extra={"task_id": task_id})
+                self._lease_lost.discard(task_id)
                 self._owned_tasks.discard(task_id)
         return True
+
+    def _start_heartbeat(self, record: TaskRecord) -> tuple[threading.Event, threading.Thread]:
+        """Renew the execution lease and watch for a cancel written by another process."""
+
+        stop = threading.Event()
+        interval = max(self._lease_seconds / 3, 0.05)
+
+        def beat() -> None:
+            assert self._store is not None
+            while not stop.wait(interval):
+                try:
+                    renewed = self._store.renew_lease(
+                        record.task_id,
+                        owner_id=self._owner_id,
+                        fencing_token=record.fencing_token,
+                        lease_seconds=self._lease_seconds,
+                    )
+                    cancel = renewed and self._store.is_cancel_requested(record.task_id)
+                except Exception:  # noqa: BLE001 - a transient DB error must not kill the run
+                    LOGGER.exception("lease heartbeat failed", extra={"task_id": record.task_id})
+                    continue
+                if not renewed:
+                    with self._lock:
+                        self._lease_lost.add(record.task_id)
+                        record.cancel_event.set()
+                        if record.state is not None:
+                            record.state.request_cancel()
+                    return
+                if cancel:
+                    with self._lock:
+                        record.cancel_event.set()
+                        if record.state is not None:
+                            record.state.request_cancel()
+
+        thread = threading.Thread(target=beat, name=f"lease-{record.task_id[:8]}", daemon=True)
+        thread.start()
+        return stop, thread
+
+    def _owns_result(self, record: TaskRecord, claimed: bool) -> bool:
+        """False when another worker took over the task: its result must be discarded."""
+
+        if not claimed or self._store is None:
+            return True
+        if record.task_id in self._lease_lost:
+            return False
+        try:
+            return self._store.holds_lease(
+                record.task_id, owner_id=self._owner_id, fencing_token=record.fencing_token
+            )
+        except RuntimeError:
+            return True
+
+    def recover_expired_tasks(self) -> list[str]:
+        """Requeue or flag tasks whose worker stopped renewing its lease.
+
+        A task is requeued only when rerunning cannot repeat a side effect: its
+        patch was never applied to the real repository (isolated workspaces
+        count as safe) and no decided approval was being continued. Anything
+        else is failed with a ``needs_attention`` reason for a human to inspect.
+        """
+
+        if self._store is None or self._queue is None:
+            return []
+        settled: list[str] = []
+        for snapshot in self._store.list_expired_tasks():
+            state = None
+            unreadable = False
+            if snapshot.state is not None:
+                try:
+                    state = restore_state_snapshot(
+                        snapshot.state, snapshot.repo_path, context=f"task {snapshot.task_id}"
+                    )
+                except RuntimeError:
+                    unreadable = True
+            safe = (
+                not unreadable
+                and snapshot.resume_session_id is None
+                and (state is None or not state.patch_applied or state.workspace_path is not None)
+            )
+            error = None
+            if not safe:
+                error = (
+                    "needs_attention: the worker stopped renewing its lease after changes may "
+                    "have reached the repository; inspect it before retrying"
+                )
+            if not self._store.settle_expired(
+                snapshot.task_id,
+                fencing_token=snapshot.fencing_token,
+                requeue=safe,
+                error=error,
+            ):
+                continue
+            with self._lock:
+                self._records.pop(snapshot.task_id, None)
+                self._owned_tasks.discard(snapshot.task_id)
+            if state is not None:
+                remove_workspace(state.workspace_path)
+            record = self.get(snapshot.task_id)
+            if record is None:
+                continue
+            self._emit_event(
+                record,
+                "task.lease_expired",
+                actor="system",
+                detail={"owner_id": snapshot.owner_id, "fencing_token": snapshot.fencing_token},
+            )
+            if safe:
+                self._emit_event(record, "task.requeued", actor="system")
+                try:
+                    self._queue.enqueue(record.task_id)
+                except Exception as exc:  # noqa: BLE001
+                    record.error = f"could not requeue task: {exc}"
+                    record.status = TaskStatus.FAILED
+                    self._persist(record)
+                    self._emit_event(record, "task.failed", actor="system", detail={"error": str(exc)})
+            else:
+                self._emit_event(record, "task.needs_attention", actor="system")
+                self._emit_event(record, "task.failed", actor="system", detail={"error": error})
+            settled.append(record.task_id)
+        return settled
+
+    def merge(self, task_id: str, *, merged_by: str) -> TaskRecord:
+        """Apply a completed isolated run's final diff to the original repository."""
+
+        with self._lock:
+            record = self.get(task_id)
+            if record is None:
+                raise KeyError(f"task not found: {task_id}")
+            state = record.state
+            if record.status != TaskStatus.COMPLETED or state is None:
+                raise RuntimeError(f"only completed tasks can be merged: {task_id}")
+            if state.merged:
+                raise RuntimeError(f"task has already been merged: {task_id}")
+            if not state.final_diff:
+                raise RuntimeError(f"task has no final diff to merge: {task_id}")
+            paths = [
+                path
+                for entry in state.patch_history
+                if entry.get("applied")
+                for path in entry["paths"]
+            ]
+            try:
+                touched = merge_final_diff(record.repo_path, state.final_diff, paths)
+            except (OSError, ValueError, PermissionError) as exc:
+                raise RuntimeError(f"final diff no longer applies cleanly: {exc}") from exc
+            state.merged = True
+            _touch(record)
+            self._persist(record)
+            self._emit_event(
+                record, "task.merged", actor=merged_by, detail={"paths": list(touched)}
+            )
+            return record
 
     def fail_queued(self, task_id: str, error: str) -> bool:
         """Settle a claimed task when worker-side setup fails before Agent.run."""
@@ -332,6 +525,7 @@ class CodePilotTaskManager:
             if record is None or record.status != TaskStatus.RUNNING:
                 return False
             record.error = error
+            record.resume_session_id = None
             record.status = TaskStatus.FAILED
             self._finish_metrics(record)
             _touch(record)
@@ -355,8 +549,11 @@ class CodePilotTaskManager:
                 if record.approval_session_id != session_id:
                     continue
                 record.result = result
+                record.resume_session_id = None
                 record.state = result.state
                 record.status = _status_for(result.state)
+                # A follow-up patch after failing tests pauses in a new session.
+                record.approval_session_id = result.session_id or record.approval_session_id
                 record.final_message = result.final_message
                 _touch(record)
                 self._collect_result_metrics(record, result)
@@ -376,6 +573,57 @@ class CodePilotTaskManager:
                 )
                 return record
         return None
+
+    def task_for_session(self, session_id: str) -> TaskRecord | None:
+        """Return the task that is waiting on one approval session, if any."""
+
+        with self._lock:
+            for record in self.list():
+                if record.approval_session_id == session_id:
+                    return record
+        return None
+
+    def schedule_resume(
+        self,
+        session_id: str,
+        *,
+        decision: str,
+        resolved_by: str,
+        comment: str | None = None,
+        agent: CodePilotAgent | None = None,
+    ) -> TaskRecord:
+        """Queue the continuation of a run whose review decision is already recorded.
+
+        The HTTP request only records the decision; the model calls and test runs
+        that follow execute on the normal task channel (thread pool or Redis
+        worker), where they can be cancelled and observed like any other task.
+        """
+
+        with self._lock:
+            record = self.task_for_session(session_id)
+            if record is None:
+                raise KeyError(f"no task is waiting on approval session: {session_id}")
+            if record.status != TaskStatus.WAITING_APPROVAL:
+                raise RuntimeError(f"task is not waiting for approval: {record.task_id}")
+            record.resume_session_id = session_id
+            record.result = None  # the paused session is closed once the decision is recorded
+            record.status = TaskStatus.PENDING
+            _touch(record)
+            self._persist(record)
+            self._persist_metrics(record)
+            self._emit_event(
+                record,
+                "approval.resolved",
+                actor=resolved_by,
+                detail={"decision": decision, "comment": comment, "session_id": session_id},
+            )
+            if self._queue is not None:
+                self._enqueue_or_fail(record)
+            else:
+                if agent is None:
+                    raise ValueError("agent is required when an external queue is not configured")
+                record.future = self._executor.submit(self._execute, record, agent)
+            return record
 
     def cancel(self, task_id: str, *, requested_by: str) -> TaskRecord:
         with self._lock:
@@ -418,6 +666,31 @@ class CodePilotTaskManager:
                 record.status = TaskStatus.CANCELLED
             elif record.future is not None and record.future.cancel():
                 record.status = TaskStatus.CANCELLED
+            elif (
+                record.status == TaskStatus.PENDING
+                and record.future is None
+                and self._queue is not None
+                and self._store is not None
+                and self._store.cancel_pending_task(record.task_id)
+            ):
+                # Queued but not yet claimed by any worker: settle it here.
+                record.status = TaskStatus.CANCELLED
+            elif (
+                record.status == TaskStatus.RUNNING
+                and self._queue is not None
+                and self._store is not None
+                and task_id not in self._owned_tasks
+                and self._store.request_task_cancel(task_id)
+            ):
+                # Another process runs it: persist the intent; its heartbeat acts on it.
+                record.status = TaskStatus.CANCELLING
+                self._emit_event(
+                    record,
+                    "task.cancel.requested",
+                    actor=requested_by,
+                    detail={"status": record.status.value},
+                )
+                return record
             else:
                 record.status = TaskStatus.CANCELLING
             _touch(record)
@@ -460,7 +733,11 @@ class CodePilotTaskManager:
                 self._mark_started(record)
                 self._persist(record)
                 self._persist_metrics(record)
-                self._emit_event(record, "task.started", actor="system")
+                self._emit_event(
+                    record,
+                    "task.resumed" if record.resume_session_id else "task.started",
+                    actor="system",
+                )
 
         def attach_state(state: CodePilotState) -> None:
             with self._lock:
@@ -469,15 +746,23 @@ class CodePilotTaskManager:
                     state.request_cancel()
                 self._persist(record)
 
+        resume_session_id = record.resume_session_id
         try:
-            result = agent.run(
-                record.issue,
-                record.repo_path,
-                created_by=record.created_by,
-                state_callback=attach_state,
-            )
+            if resume_session_id is not None:
+                result = agent.continue_decided(resume_session_id, state_callback=attach_state)
+            else:
+                result = agent.run(
+                    record.issue,
+                    record.repo_path,
+                    created_by=record.created_by,
+                    state_callback=attach_state,
+                )
         except Exception as exc:  # noqa: BLE001 - task boundary must always settle
             with self._lock:
+                if not self._owns_result(record, claimed):
+                    self._emit_event(record, "task.lease_lost", actor="worker")
+                    return
+                record.resume_session_id = None
                 record.error = str(exc)
                 record.status = (
                     TaskStatus.CANCELLED
@@ -497,6 +782,10 @@ class CodePilotTaskManager:
             return
 
         with self._lock:
+            if not self._owns_result(record, claimed):
+                self._emit_event(record, "task.lease_lost", actor="worker")
+                return
+            record.resume_session_id = None
             record.result = result
             record.state = result.state
             record.status = _status_for(result.state)
@@ -597,7 +886,7 @@ class CodePilotTaskManager:
             if snapshot.state is not None
             else None
         )
-        return TaskRecord(
+        record = TaskRecord(
             task_id=snapshot.task_id,
             issue=snapshot.issue,
             repo_path=Path(snapshot.repo_path),
@@ -608,11 +897,18 @@ class CodePilotTaskManager:
             state=state,
             error=snapshot.error,
             approval_session_id=snapshot.approval_session_id,
+            resume_session_id=snapshot.resume_session_id,
+            model_profile=snapshot.model_profile,
+            fencing_token=snapshot.fencing_token,
             final_message=snapshot.final_message,
             created_at=snapshot.created_at,
             updated_at=snapshot.updated_at,
             metrics=None,
         )
+        if snapshot.cancel_requested and snapshot.status in {"running", "cancelling"}:
+            record.cancel_event.set()
+            record.status = TaskStatus.CANCELLING
+        return record
 
     def _persist(self, record: TaskRecord) -> None:
         if self._store is None:
@@ -632,6 +928,8 @@ class CodePilotTaskManager:
                 final_message=record.final_message,
                 created_at=record.created_at,
                 updated_at=record.updated_at,
+                resume_session_id=record.resume_session_id,
+                model_profile=record.model_profile,
             )
         )
 

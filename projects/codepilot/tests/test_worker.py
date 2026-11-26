@@ -271,3 +271,113 @@ def test_worker_keeps_running_task_message_pending(tmp_path: Path):
         assert [message.task_id for message in queue._in_flight.values()] == [record.task_id]
     finally:
         manager.shutdown()
+
+
+def test_worker_continues_a_decided_approval_on_the_task_channel(tmp_path: Path):
+    import difflib
+    import sys
+
+    from agent_shared import ToolCall
+    from codepilot.api import ApiPrincipal, create_app
+    from fastapi.testclient import TestClient
+
+    source = tmp_path / "service.py"
+    before, after = "def run():\n    return 1\n", "def run():\n    return 2\n"
+    source.write_text(before, encoding="utf-8")
+    (tmp_path / "test_service.py").write_text(
+        "from service import run\n\n\ndef test_run():\n    assert run() == 2\n",
+        encoding="utf-8",
+    )
+    patch = "".join(
+        difflib.unified_diff(
+            before.splitlines(True),
+            after.splitlines(True),
+            fromfile="a/service.py",
+            tofile="b/service.py",
+        )
+    )
+    models = iter(
+        [
+            ScriptedModel(
+                [
+                    ModelResponse(
+                        tool_calls=(
+                            ToolCall(
+                                "patch",
+                                "propose_patch",
+                                {"patch": patch, "paths": ["service.py"]},
+                            ),
+                        )
+                    )
+                ]
+            ),
+            ScriptedModel(
+                [
+                    ModelResponse(
+                        tool_calls=(
+                            ToolCall(
+                                "tests",
+                                "run_tests",
+                                {"command": [sys.executable, "-m", "pytest", "test_service.py", "-q"]},
+                            ),
+                        )
+                    ),
+                    ModelResponse(content="Verified"),
+                ]
+            ),
+        ]
+    )
+    database = tmp_path / "state.sqlite3"
+    store = SqliteApprovalSessionStore(database)
+    queue = InMemoryTaskQueue()
+    api_manager = CodePilotTaskManager(store=store, queue=queue)
+    worker_manager = CodePilotTaskManager(store=SqliteApprovalSessionStore(database), queue=queue)
+
+    def factory(repo: Path) -> CodePilotAgent:
+        return CodePilotAgent(next(models), session_store=store)
+
+    app = create_app(
+        factory,
+        store,
+        allowed_repo_roots=[tmp_path],
+        api_keys={
+            "dev": ApiPrincipal("alice", frozenset({"developer"})),
+            "review": ApiPrincipal("bob", frozenset({"reviewer"})),
+        },
+        task_manager=api_manager,
+    )
+    worker = CodePilotWorker(queue=queue, task_manager=worker_manager, agent_factory=factory)
+    try:
+        with TestClient(app) as api:
+            task_id = api.post(
+                "/v1/tasks",
+                json={"issue": "return two", "repo_path": str(tmp_path)},
+                headers={"X-API-Key": "dev", "Idempotency-Key": "submit"},
+            ).json()["task_id"]
+            assert worker.run_once(block_ms=0) == 1
+            session_id = worker_manager.get(task_id).approval_session_id
+            assert worker_manager.get(task_id).status == TaskStatus.WAITING_APPROVAL
+
+            decision = api.post(
+                f"/v1/approval-sessions/{session_id}/decision",
+                json={"decision": "approve"},
+                headers={"X-API-Key": "review", "Idempotency-Key": "approve"},
+            )
+            assert decision.status_code == 202
+            assert source.read_text(encoding="utf-8") == before
+            assert store.get_task(task_id).resume_session_id == session_id
+
+            assert worker.run_once(block_ms=0) == 1
+            assert source.read_text(encoding="utf-8") == after
+            settled = store.get_task(task_id)
+            assert settled.status == "completed"
+            assert settled.resume_session_id is None
+            assert not queue._in_flight
+            events = [event.event_type for event in store.list_task_events(task_id)]
+            assert "approval.resolved" in events
+            assert "task.resumed" in events
+            # A redelivered message must not run the continuation again.
+            assert worker.run_once(block_ms=0) == 0
+    finally:
+        api_manager.shutdown()
+        worker_manager.shutdown()

@@ -70,6 +70,7 @@ label span { color: var(--muted); }
 input, textarea { width: 100%; border: 1px solid var(--line-strong); border-radius: 4px; outline: 0; background: var(--surface-soft); color: var(--text); padding: 10px 11px; }
 input:focus, textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 2px #f0a55b22; }
 textarea { min-height: 104px; resize: vertical; }
+select { width: 100%; border: 1px solid var(--line-strong); border-radius: 4px; background: var(--surface-soft); color: var(--text); padding: 10px 11px; }
 .wide-field { grid-row: span 2; }
 .credential-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
 .form-footer { grid-column: 1 / -1; padding-top: 2px; }
@@ -152,3 +153,13 @@ textarea { min-height: 104px; resize: vertical; }
   .credential-grid, .result-grid { grid-template-columns: 1fr; }
   .topbar { padding-inline: 16px; }
 }
+
+.review-box { margin-bottom: 12px; }
+.review-box textarea { min-height: 72px; }
+.history-card { margin-top: 12px; padding: 15px; border: 1px solid var(--line); background: var(--surface-soft); }
+.history-list { display: grid; gap: 8px; margin-top: 12px; }
+.history-item { border: 1px solid var(--line); padding: 8px 10px; font-size: 12px; }
+.history-item summary { display: flex; flex-wrap: wrap; gap: 4px 14px; cursor: pointer; color: var(--muted); }
+.history-item summary strong { color: var(--text); }
+.history-comment { margin: 10px 0 0; color: var(--text); }
+.history-paths { margin: 6px 0; color: var(--muted); font-size: 11px; }

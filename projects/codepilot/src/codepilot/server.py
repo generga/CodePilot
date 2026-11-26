@@ -2,15 +2,17 @@
 
 from __future__ import annotations
 
+import atexit
 import os
 from pathlib import Path
 
-from agent_shared import Settings, TraceRecorder
+from agent_shared import Settings, TraceRecorder, load_model_profiles
 
 from .agent import CodePilotAgent
 from .api import ApiPrincipal, create_app
 from .cli import build_model
 from .queue import RedisTaskQueue
+from .server_options import agent_isolation_options
 from .session_store import SqliteApprovalSessionStore
 from .task_manager import CodePilotTaskManager
 
@@ -49,13 +51,16 @@ def build_app():
     )
     store = SqliteApprovalSessionStore(session_db)
 
-    def agent_factory(repo: Path) -> CodePilotAgent:
+    profiles = load_model_profiles(settings)
+
+    def agent_factory(repo: Path, profile: str | None = None) -> CodePilotAgent:
         trace = TraceRecorder()
-        trace.record("run.factory.created", project="codepilot", repo=str(repo))
+        trace.record("run.factory.created", project="codepilot", repo=str(repo), model=profile)
         return CodePilotAgent(
-            build_model(settings, repo, offline=False),
+            build_model(settings, repo, offline=False, profile=profile),
             trace=trace,
             session_store=store,
+            **agent_isolation_options(),
         )
 
     queue = None
@@ -77,8 +82,13 @@ def build_app():
         allowed_repo_roots=_required_roots(),
         api_keys=_required_api_keys(),
         task_manager=task_manager,
+        model_profiles=[profile.public() for profile in profiles.values()],
+        default_model="default" if "default" in profiles else None,
+        allow_self_approval=os.environ.get("CODEPILOT_ALLOW_SELF_APPROVAL", "").strip().casefold()
+        in {"1", "true", "yes", "on"},
     )
-    app.add_event_handler("shutdown", task_manager.shutdown)
+    # Newer Starlette releases removed add_event_handler; stop the pool at exit instead.
+    atexit.register(task_manager.shutdown)
     return app
 
 

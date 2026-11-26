@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import sqlite3
+import time
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -17,6 +18,15 @@ _APPROVED = "approved"
 _REJECTED = "rejected"
 _FAILED = "failed"
 _CANCELLED = "cancelled"
+_CHANGES_REQUESTED = "changes_requested"
+
+# Review decisions accepted by the API and the session status each one records.
+DECISION_STATUSES = {
+    "approve": _APPROVED,
+    "reject": _REJECTED,
+    "request_changes": _CHANGES_REQUESTED,
+}
+_STATUS_DECISIONS = {status: decision for decision, status in DECISION_STATUSES.items()}
 
 
 class IdempotencyConflictError(RuntimeError):
@@ -42,6 +52,13 @@ class ApprovalSessionRecord:
     resolved_by: str | None
     created_at: str
     updated_at: str
+    comment: str | None = None
+
+    @property
+    def decision(self) -> str | None:
+        """The review decision recorded for this session, if any."""
+
+        return _STATUS_DECISIONS.get(self.status)
 
 
 @dataclass(frozen=True)
@@ -61,6 +78,16 @@ class TaskRecordSnapshot:
     final_message: str
     created_at: str
     updated_at: str
+    # Set while a recorded review decision waits for a worker to continue the run.
+    resume_session_id: str | None = None
+    # Model profile chosen at submission; None selects the server default.
+    model_profile: str | None = None
+    # Execution lease: only the owner holding the current fencing token may settle the task.
+    owner_id: str | None = None
+    lease_expires_at: float | None = None
+    fencing_token: int = 0
+    # Cancellation intent persisted so another process can observe it.
+    cancel_requested: bool = False
 
 
 @dataclass(frozen=True)
@@ -140,7 +167,7 @@ class SqliteApprovalSessionStore:
                     """
                     SELECT session_id, repo_path, state_json, messages_json,
                            next_step, tool_message_index, status, created_by,
-                           resolved_by, created_at, updated_at
+                           resolved_by, created_at, updated_at, resolution_comment
                     FROM approval_sessions
                     WHERE session_id = ?
                     """,
@@ -171,6 +198,7 @@ class SqliteApprovalSessionStore:
             resolved_by=row[8],
             created_at=row[9],
             updated_at=row[10],
+            comment=row[11],
         )
 
     def check_ready(self) -> bool:
@@ -197,8 +225,8 @@ class SqliteApprovalSessionStore:
                     INSERT INTO tasks (
                         task_id, issue, repo_path, created_by, retry_count, parent_task_id,
                         status, state_json, error, approval_session_id, final_message,
-                        created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        created_at, updated_at, resume_session_id, model_profile
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     ON CONFLICT(task_id) DO UPDATE SET
                         issue = excluded.issue,
                         repo_path = excluded.repo_path,
@@ -211,7 +239,9 @@ class SqliteApprovalSessionStore:
                         approval_session_id = excluded.approval_session_id,
                         final_message = excluded.final_message,
                         created_at = excluded.created_at,
-                        updated_at = excluded.updated_at
+                        updated_at = excluded.updated_at,
+                        resume_session_id = excluded.resume_session_id,
+                        model_profile = excluded.model_profile
                     """,
                     (
                         snapshot.task_id,
@@ -229,6 +259,8 @@ class SqliteApprovalSessionStore:
                         snapshot.final_message,
                         snapshot.created_at,
                         snapshot.updated_at,
+                        snapshot.resume_session_id,
+                        snapshot.model_profile,
                     ),
                 )
         except (sqlite3.Error, TypeError, ValueError) as exc:
@@ -243,7 +275,9 @@ class SqliteApprovalSessionStore:
                     """
                     SELECT task_id, issue, repo_path, created_by, retry_count, parent_task_id,
                            status, state_json, error, approval_session_id,
-                           final_message, created_at, updated_at
+                           final_message, created_at, updated_at, resume_session_id,
+                           model_profile, owner_id, lease_expires_at, fencing_token,
+                           cancel_requested
                     FROM tasks
                     WHERE task_id = ?
                     """,
@@ -253,8 +287,167 @@ class SqliteApprovalSessionStore:
             raise RuntimeError(f"could not read task: {exc}") from exc
         return _task_snapshot(row) if row is not None else None
 
-    def claim_task(self, task_id: str) -> bool:
-        """Atomically claim a pending task for one external worker."""
+    def claim_task(
+        self,
+        task_id: str,
+        *,
+        owner_id: str | None = None,
+        lease_seconds: float | None = None,
+    ) -> bool:
+        """Atomically claim a pending task for one external worker.
+
+        A claim bumps the fencing token and, when ``lease_seconds`` is given,
+        starts an execution lease that the owner must keep renewing.
+        """
+
+        if not task_id.strip():
+            raise ValueError("task_id must not be empty")
+        expires = time.time() + lease_seconds if lease_seconds else None
+        try:
+            with self._connect() as connection:
+                cursor = connection.execute(
+                    """
+                    UPDATE tasks
+                    SET status = 'running', updated_at = ?, owner_id = ?,
+                        lease_expires_at = ?, fencing_token = fencing_token + 1,
+                        cancel_requested = 0
+                    WHERE task_id = ? AND status = 'pending'
+                    """,
+                    (_timestamp(), owner_id, expires, task_id),
+                )
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"could not claim task: {exc}") from exc
+        return cursor.rowcount == 1
+
+    def renew_lease(
+        self, task_id: str, *, owner_id: str, fencing_token: int, lease_seconds: float
+    ) -> bool:
+        """Extend a lease; False means another owner took over (the lease is lost)."""
+
+        return self._lease_update(
+            "SET lease_expires_at = ?",
+            (time.time() + lease_seconds,),
+            task_id,
+            owner_id,
+            fencing_token,
+        )
+
+    def release_lease(self, task_id: str, *, owner_id: str, fencing_token: int) -> bool:
+        return self._lease_update(
+            "SET owner_id = NULL, lease_expires_at = NULL", (), task_id, owner_id, fencing_token
+        )
+
+    def _lease_update(
+        self,
+        assignment: str,
+        values: tuple[Any, ...],
+        task_id: str,
+        owner_id: str,
+        fencing_token: int,
+    ) -> bool:
+        try:
+            with self._connect() as connection:
+                cursor = connection.execute(
+                    f"UPDATE tasks {assignment} WHERE task_id = ? AND owner_id = ? "  # noqa: S608
+                    "AND fencing_token = ?",
+                    (*values, task_id, owner_id, fencing_token),
+                )
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"could not update task lease: {exc}") from exc
+        return cursor.rowcount == 1
+
+    def holds_lease(self, task_id: str, *, owner_id: str, fencing_token: int) -> bool:
+        try:
+            with self._connect() as connection:
+                row = connection.execute(
+                    "SELECT 1 FROM tasks WHERE task_id = ? AND owner_id = ? AND fencing_token = ?",
+                    (task_id, owner_id, fencing_token),
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"could not read task lease: {exc}") from exc
+        return row is not None
+
+    def request_task_cancel(self, task_id: str) -> bool:
+        """Persist the intent to cancel a task that a worker is executing."""
+
+        try:
+            with self._connect() as connection:
+                cursor = connection.execute(
+                    """
+                    UPDATE tasks SET cancel_requested = 1
+                    WHERE task_id = ? AND status IN ('running', 'cancelling')
+                    """,
+                    (task_id,),
+                )
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"could not persist cancel request: {exc}") from exc
+        return cursor.rowcount == 1
+
+    def is_cancel_requested(self, task_id: str) -> bool:
+        try:
+            with self._connect() as connection:
+                row = connection.execute(
+                    "SELECT cancel_requested FROM tasks WHERE task_id = ?", (task_id,)
+                ).fetchone()
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"could not read cancel request: {exc}") from exc
+        return bool(row[0]) if row is not None else False
+
+    def list_expired_tasks(self, *, now: float | None = None) -> list[TaskRecordSnapshot]:
+        """Running tasks whose lease ran out (their worker is presumed dead)."""
+
+        try:
+            with self._connect() as connection:
+                rows = connection.execute(
+                    f"""
+                    SELECT {_TASK_COLUMNS} FROM tasks
+                    WHERE status = 'running' AND lease_expires_at IS NOT NULL
+                      AND lease_expires_at < ?
+                    ORDER BY created_at, task_id
+                    """,  # noqa: S608 - constant column list
+                    (time.time() if now is None else now,),
+                ).fetchall()
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"could not list expired tasks: {exc}") from exc
+        return [_task_snapshot(row) for row in rows]
+
+    def settle_expired(
+        self,
+        task_id: str,
+        *,
+        fencing_token: int,
+        requeue: bool,
+        error: str | None = None,
+        now: float | None = None,
+    ) -> bool:
+        """Requeue or fail an expired task unless its owner renewed or changed meanwhile."""
+
+        status = "pending" if requeue else "failed"
+        try:
+            with self._connect() as connection:
+                cursor = connection.execute(
+                    """
+                    UPDATE tasks
+                    SET status = ?, owner_id = NULL, lease_expires_at = NULL,
+                        error = COALESCE(?, error), updated_at = ?
+                    WHERE task_id = ? AND status = 'running' AND fencing_token = ?
+                      AND lease_expires_at IS NOT NULL AND lease_expires_at < ?
+                    """,
+                    (
+                        status,
+                        error,
+                        _timestamp(),
+                        task_id,
+                        fencing_token,
+                        time.time() if now is None else now,
+                    ),
+                )
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"could not settle expired task: {exc}") from exc
+        return cursor.rowcount == 1
+
+    def cancel_pending_task(self, task_id: str) -> bool:
+        """Atomically cancel a task that no worker has claimed yet."""
 
         if not task_id.strip():
             raise ValueError("task_id must not be empty")
@@ -263,13 +456,13 @@ class SqliteApprovalSessionStore:
                 cursor = connection.execute(
                     """
                     UPDATE tasks
-                    SET status = 'running', updated_at = ?
+                    SET status = 'cancelled', resume_session_id = NULL, updated_at = ?
                     WHERE task_id = ? AND status = 'pending'
                     """,
                     (_timestamp(), task_id),
                 )
         except sqlite3.Error as exc:
-            raise RuntimeError(f"could not claim task: {exc}") from exc
+            raise RuntimeError(f"could not cancel pending task: {exc}") from exc
         return cursor.rowcount == 1
 
     def list_tasks(self) -> list[TaskRecordSnapshot]:
@@ -279,7 +472,9 @@ class SqliteApprovalSessionStore:
                     """
                     SELECT task_id, issue, repo_path, created_by, retry_count, parent_task_id,
                            status, state_json, error, approval_session_id,
-                           final_message, created_at, updated_at
+                           final_message, created_at, updated_at, resume_session_id,
+                           model_profile, owner_id, lease_expires_at, fencing_token,
+                           cancel_requested
                     FROM tasks
                     ORDER BY created_at, task_id
                     """
@@ -436,16 +631,26 @@ class SqliteApprovalSessionStore:
     def resolve(
         self,
         session_id: str,
-        approved: bool,
+        decision: bool | str,
         *,
         resolved_by: str | None = None,
+        comment: str | None = None,
     ) -> None:
-        """Atomically claim a pending session for one approval decision."""
+        """Atomically claim a pending session for one review decision.
 
+        ``decision`` is ``approve``, ``reject`` or ``request_changes``; a bool is
+        accepted for the original approve/reject API.
+        """
+
+        if isinstance(decision, bool):
+            decision = "approve" if decision else "reject"
+        if decision not in DECISION_STATUSES:
+            raise ValueError(f"unknown review decision: {decision}")
         self._resolve_pending(
             session_id,
-            _APPROVED if approved else _REJECTED,
+            DECISION_STATUSES[decision],
             resolved_by=resolved_by,
+            comment=comment,
         )
 
     def cancel(self, session_id: str, *, resolved_by: str | None = None) -> None:
@@ -477,6 +682,7 @@ class SqliteApprovalSessionStore:
         status: str,
         *,
         resolved_by: str | None,
+        comment: str | None = None,
     ) -> None:
         if not session_id.strip():
             raise ValueError("session_id must not be empty")
@@ -485,10 +691,17 @@ class SqliteApprovalSessionStore:
                 cursor = connection.execute(
                     """
                     UPDATE approval_sessions
-                    SET status = ?, resolved_by = ?, updated_at = ?
+                    SET status = ?, resolved_by = ?, resolution_comment = ?, updated_at = ?
                     WHERE session_id = ? AND status = ?
                     """,
-                    (status, _optional_actor(resolved_by), _timestamp(), session_id, _PENDING),
+                    (
+                        status,
+                        _optional_actor(resolved_by),
+                        comment,
+                        _timestamp(),
+                        session_id,
+                        _PENDING,
+                    ),
                 )
                 if cursor.rowcount == 1:
                     return
@@ -501,6 +714,27 @@ class SqliteApprovalSessionStore:
         if exists is None:
             raise KeyError(f"approval session not found: {session_id}")
         raise RuntimeError(f"approval session has already been resolved: {session_id}")
+
+    def claim_continuation(self, session_id: str) -> bool:
+        """Atomically claim the right to execute a recorded decision exactly once."""
+
+        if not session_id.strip():
+            raise ValueError("session_id must not be empty")
+        decided = tuple(DECISION_STATUSES.values())
+        try:
+            with self._connect() as connection:
+                cursor = connection.execute(
+                    f"""
+                    UPDATE approval_sessions
+                    SET continued = 1, updated_at = ?
+                    WHERE session_id = ? AND continued = 0
+                      AND status IN ({", ".join("?" for _ in decided)})
+                    """,  # noqa: S608 - placeholders only, values are bound
+                    (_timestamp(), session_id, *decided),
+                )
+        except sqlite3.Error as exc:
+            raise RuntimeError(f"could not claim approval continuation: {exc}") from exc
+        return cursor.rowcount == 1
 
     def mark_failed(self, session_id: str) -> None:
         """Record that an approved continuation could not apply its patch."""
@@ -630,18 +864,27 @@ class SqliteApprovalSessionStore:
                         next_step INTEGER NOT NULL CHECK (next_step > 0),
                         tool_message_index INTEGER NOT NULL CHECK (tool_message_index >= 0),
                         status TEXT NOT NULL CHECK (
-                            status IN ('pending', 'approved', 'rejected', 'failed', 'cancelled')
+                            status IN (
+                                'pending', 'approved', 'rejected', 'failed', 'cancelled',
+                                'changes_requested'
+                            )
                         ),
                         created_by TEXT,
                         resolved_by TEXT,
                         created_at TEXT NOT NULL,
-                        updated_at TEXT NOT NULL
+                        updated_at TEXT NOT NULL,
+                        resolution_comment TEXT,
+                        continued INTEGER NOT NULL DEFAULT 0
                     )
                     """
                 )
                 _ensure_column(connection, "approval_sessions", "created_by", "TEXT")
                 _ensure_column(connection, "approval_sessions", "resolved_by", "TEXT")
                 _upgrade_approval_status_constraint(connection)
+                _ensure_column(connection, "approval_sessions", "resolution_comment", "TEXT")
+                _ensure_column(
+                    connection, "approval_sessions", "continued", "INTEGER NOT NULL DEFAULT 0"
+                )
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS idempotency_records (
@@ -687,6 +930,16 @@ class SqliteApprovalSessionStore:
                     "INTEGER NOT NULL DEFAULT 0",
                 )
                 _ensure_column(connection, "tasks", "parent_task_id", "TEXT")
+                _ensure_column(connection, "tasks", "resume_session_id", "TEXT")
+                _ensure_column(connection, "tasks", "model_profile", "TEXT")
+                _ensure_column(connection, "tasks", "owner_id", "TEXT")
+                _ensure_column(connection, "tasks", "lease_expires_at", "REAL")
+                _ensure_column(
+                    connection, "tasks", "fencing_token", "INTEGER NOT NULL DEFAULT 0"
+                )
+                _ensure_column(
+                    connection, "tasks", "cancel_requested", "INTEGER NOT NULL DEFAULT 0"
+                )
                 connection.execute(
                     """
                     CREATE TABLE IF NOT EXISTS task_events (
@@ -782,7 +1035,7 @@ def _upgrade_approval_status_constraint(connection: sqlite3.Connection) -> None:
         "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'approval_sessions'"
     ).fetchone()
     schema = (row[0] if row else "").casefold()
-    if "'cancelled'" in schema:
+    if "'changes_requested'" in schema:
         return
 
     connection.execute("ALTER TABLE approval_sessions RENAME TO approval_sessions_legacy")
@@ -796,7 +1049,10 @@ def _upgrade_approval_status_constraint(connection: sqlite3.Connection) -> None:
             next_step INTEGER NOT NULL CHECK (next_step > 0),
             tool_message_index INTEGER NOT NULL CHECK (tool_message_index >= 0),
             status TEXT NOT NULL CHECK (
-                status IN ('pending', 'approved', 'rejected', 'failed', 'cancelled')
+                status IN (
+                                'pending', 'approved', 'rejected', 'failed', 'cancelled',
+                                'changes_requested'
+                            )
             ),
             created_by TEXT,
             resolved_by TEXT,
@@ -830,12 +1086,17 @@ def state_to_dict(state: CodePilotState) -> dict[str, Any]:
         "patch": state.patch,
         "patch_paths": list(state.patch_paths),
         "patch_applied": state.patch_applied,
+        "awaiting_tests": state.awaiting_tests,
         "test_output": state.test_output,
         "tests_passed": state.tests_passed,
         "errors": list(state.errors),
         "attempts": state.attempts,
         "max_attempts": state.max_attempts,
         "cancel_requested": state.cancel_requested,
+        "patch_history": [dict(entry) for entry in state.patch_history],
+        "workspace_path": str(state.workspace_path) if state.workspace_path else None,
+        "final_diff": state.final_diff,
+        "merged": state.merged,
     }
 
 
@@ -857,15 +1118,27 @@ def restore_state_snapshot(
             patch=_optional_string(snapshot, "patch"),
             patch_paths=_string_list(snapshot, "patch_paths"),
             patch_applied=_required_bool(snapshot, "patch_applied"),
+            awaiting_tests=_defaulted_bool(snapshot, "awaiting_tests"),
             test_output=_optional_string(snapshot, "test_output"),
             tests_passed=_optional_bool(snapshot, "tests_passed"),
             errors=_string_list(snapshot, "errors"),
             attempts=_required_int(snapshot, "attempts"),
             max_attempts=_required_int(snapshot, "max_attempts"),
             cancel_requested=_optional_bool(snapshot, "cancel_requested") or False,
+            patch_history=_dict_list(snapshot, "patch_history"),
+            workspace_path=_workspace_path(snapshot),
+            final_diff=_defaulted_string(snapshot, "final_diff"),
+            merged=_defaulted_bool(snapshot, "merged"),
         )
     except (KeyError, TypeError, ValueError) as exc:
         raise RuntimeError(f"{context} has invalid state") from exc
+
+
+_TASK_COLUMNS = (
+    "task_id, issue, repo_path, created_by, retry_count, parent_task_id, status, state_json, "
+    "error, approval_session_id, final_message, created_at, updated_at, resume_session_id, "
+    "model_profile, owner_id, lease_expires_at, fencing_token, cancel_requested"
+)
 
 
 def _task_snapshot(row: sqlite3.Row) -> TaskRecordSnapshot:
@@ -895,6 +1168,12 @@ def _task_snapshot(row: sqlite3.Row) -> TaskRecordSnapshot:
         final_message=row[10],
         created_at=row[11],
         updated_at=row[12],
+        resume_session_id=row[13],
+        model_profile=row[14],
+        owner_id=row[15],
+        lease_expires_at=row[16],
+        fencing_token=int(row[17] or 0),
+        cancel_requested=bool(row[18]),
     )
 
 
@@ -993,3 +1272,33 @@ def _string_list(snapshot: dict[str, Any], key: str) -> list[str]:
     if not isinstance(value, list) or not all(isinstance(item, str) for item in value):
         raise TypeError(key)
     return list(value)
+
+
+def _defaulted_bool(snapshot: dict[str, Any], key: str) -> bool:
+    """Read a boolean added after the first release; older snapshots omit it."""
+
+    value = snapshot.get(key, False)
+    if not isinstance(value, bool):
+        raise TypeError(key)
+    return value
+
+
+def _defaulted_string(snapshot: dict[str, Any], key: str) -> str | None:
+    value = snapshot.get(key)
+    if value is not None and not isinstance(value, str):
+        raise TypeError(key)
+    return value
+
+
+def _workspace_path(snapshot: dict[str, Any]) -> Path | None:
+    value = _defaulted_string(snapshot, "workspace_path")
+    return Path(value) if value else None
+
+
+def _dict_list(snapshot: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    """Read a list of JSON objects added after the first release."""
+
+    value = snapshot.get(key, [])
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise TypeError(key)
+    return [dict(item) for item in value]

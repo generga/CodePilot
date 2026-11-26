@@ -707,11 +707,17 @@ def test_api_approval_updates_the_async_task_record(tmp_path: Path):
             json={"approved": True},
             headers={"X-API-Key": "reviewer-token", "Idempotency-Key": "decision-task-1"},
         )
-        assert approved.status_code == 200
-        assert approved.json()["status"] == CodePilotPhase.COMPLETED.value
+        assert approved.status_code == 202
+        assert approved.json()["task_id"] == task_id
         completed = wait_for_task(client, task_id, {TaskStatus.COMPLETED.value})
         assert completed["phase"] == CodePilotPhase.COMPLETED.value
         assert source.read_text(encoding="utf-8") == after
+        history = completed["patch_history"]
+        assert len(history) == 1
+        assert history[0]["decision"] == "approve"
+        assert history[0]["decided_by"] == "bob"
+        assert history[0]["applied"] is True
+        assert history[0]["tests_passed"] is True
     finally:
         manager.shutdown()
 
@@ -762,3 +768,231 @@ def test_api_exposes_liveness_and_readiness_checks(tmp_path: Path):
     assert health.json() == {"status": "ok"}
     assert ready.status_code == 200
     assert ready.json() == {"status": "ok", "checks": {"sqlite": "ok"}}
+
+
+def _two_round_model(patch1: str, patch2: str) -> ScriptedModel:
+    test_call = ToolCall(
+        "tests", "run_tests", {"command": [sys.executable, "-m", "pytest", "tests", "-q"]}
+    )
+    return ScriptedModel(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall("p1", "propose_patch", {"patch": patch1, "paths": ["service.py"]}),
+                )
+            ),
+            ModelResponse(
+                tool_calls=(
+                    ToolCall("p2", "propose_patch", {"patch": patch2, "paths": ["service.py"]}),
+                )
+            ),
+            ModelResponse(tool_calls=(test_call,)),
+            ModelResponse(content="completed"),
+        ]
+    )
+
+
+def _service_repo(tmp_path: Path) -> tuple[Path, str, str, str]:
+    source = tmp_path / "service.py"
+    v1 = "def run():\n    return 1\n"
+    v2 = "def run():\n    return 3\n"
+    v3 = "def run():\n    return 2\n"
+    source.write_text(v1, encoding="utf-8")
+    tests = tmp_path / "tests"
+    tests.mkdir()
+    (tests / "test_service.py").write_text(
+        "from service import run\n\n\ndef test_run():\n    assert run() == 2\n",
+        encoding="utf-8",
+    )
+    return source, v1, v2, v3
+
+
+def _decide(client: TestClient, session_id: str, body: dict, key: str, token="reviewer-token"):
+    return client.post(
+        f"/v1/approval-sessions/{session_id}/decision",
+        json=body,
+        headers={"X-API-Key": token, "Idempotency-Key": key},
+    )
+
+
+def test_api_request_changes_leads_to_a_second_patch_and_completion(tmp_path: Path):
+    source, v1, v2, v3 = _service_repo(tmp_path)
+    model = _two_round_model(make_patch("service.py", v1, v2), make_patch("service.py", v1, v3))
+    manager = CodePilotTaskManager(max_workers=1)
+    client, store = make_async_client(tmp_path, model, manager=manager)
+    try:
+        task_id = client.post(
+            "/v1/tasks",
+            json={"issue": "fix run", "repo_path": str(tmp_path)},
+            headers={"X-API-Key": "alice-token", "Idempotency-Key": "t-1"},
+        ).json()["task_id"]
+        first = wait_for_task(client, task_id, {TaskStatus.WAITING_APPROVAL.value})["session_id"]
+
+        changed = _decide(
+            client,
+            first,
+            {"decision": "request_changes", "comment": "should return 2"},
+            "d-1",
+        )
+        assert changed.status_code == 202
+        deadline = time.monotonic() + 5
+        second = first
+        while second == first and time.monotonic() < deadline:
+            body = wait_for_task(client, task_id, {TaskStatus.WAITING_APPROVAL.value})
+            second = body["session_id"]
+            time.sleep(0.02)
+        assert second != first
+        assert source.read_text(encoding="utf-8") == v1  # nothing applied yet
+        assert store.get(first).status == "changes_requested"
+
+        assert _decide(client, second, {"decision": "approve"}, "d-2").status_code == 202
+        done = wait_for_task(client, task_id, {TaskStatus.COMPLETED.value})
+        assert source.read_text(encoding="utf-8") == v3
+        history = done["patch_history"]
+        assert [entry["decision"] for entry in history] == ["request_changes", "approve"]
+        assert history[0]["comment"] == "should return 2"
+        assert history[0]["applied"] is False
+        assert history[1]["tests_passed"] is True
+    finally:
+        manager.shutdown()
+
+
+def test_api_decision_validation(tmp_path: Path):
+    manager = CodePilotTaskManager(max_workers=1)
+    client, _ = make_async_client(tmp_path, ScriptedModel([]), manager=manager)
+    try:
+        missing = _decide(client, "any-session", {"decision": "request_changes"}, "d-1")
+        assert missing.status_code == 422
+        too_long = _decide(
+            client, "any-session", {"decision": "request_changes", "comment": "x" * 4001}, "d-2"
+        )
+        assert too_long.status_code == 422
+        both = _decide(client, "any-session", {"decision": "approve", "approved": True}, "d-3")
+        assert both.status_code == 422
+        neither = _decide(client, "any-session", {}, "d-4")
+        assert neither.status_code == 422
+    finally:
+        manager.shutdown()
+
+
+def _single_patch_model(patch: str) -> ScriptedModel:
+    return ScriptedModel(
+        [
+            ModelResponse(
+                tool_calls=(
+                    ToolCall("p1", "propose_patch", {"patch": patch, "paths": ["service.py"]}),
+                )
+            ),
+            ModelResponse(content="done"),
+        ]
+    )
+
+
+def test_api_blocks_self_approval_unless_enabled(tmp_path: Path):
+    source, v1, v2, _ = _service_repo(tmp_path)
+    store = SqliteApprovalSessionStore(tmp_path / "approvals.sqlite3")
+
+    def build(allow: bool):
+        manager = CodePilotTaskManager(max_workers=1, store=store)
+        app = create_app(
+            lambda repo: CodePilotAgent(
+                _single_patch_model(make_patch("service.py", v1, v2)), session_store=store
+            ),
+            store,
+            allowed_repo_roots=[tmp_path],
+            api_keys={"dev-token": ApiPrincipal("alice", frozenset({"developer", "reviewer"}))},
+            task_manager=manager,
+            allow_self_approval=allow,
+        )
+        return TestClient(app), manager
+
+    client, manager = build(False)
+    try:
+        task_id = client.post(
+            "/v1/tasks",
+            json={"issue": "fix run", "repo_path": str(tmp_path)},
+            headers={"X-API-Key": "dev-token", "Idempotency-Key": "t-1"},
+        ).json()["task_id"]
+        deadline = time.monotonic() + 5
+        body: dict = {}
+        while time.monotonic() < deadline:
+            body = client.get(f"/v1/tasks/{task_id}", headers={"X-API-Key": "dev-token"}).json()
+            if body["status"] == "waiting_approval":
+                break
+            time.sleep(0.02)
+        session_id = body["session_id"]
+        denied = _decide(client, session_id, {"decision": "approve"}, "d-1", token="dev-token")
+        assert denied.status_code == 403
+        assert store.get(session_id).status == "pending"
+        assert source.read_text(encoding="utf-8") == v1
+    finally:
+        manager.shutdown()
+
+    allowed_client, allowed_manager = build(True)
+    try:
+        allowed = _decide(
+            allowed_client, session_id, {"decision": "reject"}, "d-2", token="dev-token"
+        )
+        assert allowed.status_code == 202
+    finally:
+        allowed_manager.shutdown()
+
+
+def test_api_approval_continuation_can_be_cancelled(tmp_path: Path):
+    _, v1, v2, _ = _service_repo(tmp_path)
+    patch = make_patch("service.py", v1, v2)
+    gate = BlockingModel()
+    first = _single_patch_model(patch)
+
+    class Switch:
+        calls = 0
+
+        def complete(self, request: ModelRequest) -> ModelResponse:
+            Switch.calls += 1
+            return first.complete(request) if Switch.calls == 1 else gate.complete(request)
+
+    manager = CodePilotTaskManager(max_workers=1)
+    client, _ = make_async_client(tmp_path, Switch(), manager=manager)
+    try:
+        task_id = client.post(
+            "/v1/tasks",
+            json={"issue": "fix run", "repo_path": str(tmp_path)},
+            headers={"X-API-Key": "alice-token", "Idempotency-Key": "t-1"},
+        ).json()["task_id"]
+        session_id = wait_for_task(client, task_id, {TaskStatus.WAITING_APPROVAL.value})[
+            "session_id"
+        ]
+        assert _decide(client, session_id, {"decision": "approve"}, "d-1").status_code == 202
+        assert gate.started.wait(timeout=5)
+        cancelled = client.post(
+            f"/v1/tasks/{task_id}/cancel",
+            headers={"X-API-Key": "alice-token", "Idempotency-Key": "c-1"},
+        )
+        assert cancelled.status_code == 200
+        gate.release.set()
+        final = wait_for_task(client, task_id, {TaskStatus.CANCELLED.value})
+        assert final["status"] == "cancelled"
+    finally:
+        gate.release.set()
+        manager.shutdown()
+
+
+def test_api_duplicate_decision_is_rejected(tmp_path: Path):
+    _, v1, v2, _ = _service_repo(tmp_path)
+    model = _single_patch_model(make_patch("service.py", v1, v2))
+    manager = CodePilotTaskManager(max_workers=1)
+    client, _ = make_async_client(tmp_path, model, manager=manager)
+    try:
+        task_id = client.post(
+            "/v1/tasks",
+            json={"issue": "fix run", "repo_path": str(tmp_path)},
+            headers={"X-API-Key": "alice-token", "Idempotency-Key": "t-1"},
+        ).json()["task_id"]
+        session_id = wait_for_task(client, task_id, {TaskStatus.WAITING_APPROVAL.value})[
+            "session_id"
+        ]
+        assert _decide(client, session_id, {"decision": "reject"}, "d-1").status_code == 202
+        assert _decide(client, session_id, {"decision": "reject"}, "d-2").status_code == 409
+        assert _decide(client, session_id, {"decision": "reject"}, "d-1").status_code == 202
+    finally:
+        manager.shutdown()

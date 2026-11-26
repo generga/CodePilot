@@ -10,11 +10,14 @@ from pathlib import Path
 
 from agent_shared import (
     ModelResponse,
+    ModelProfile,
     OpenAICompatibleClient,
     ScriptedModel,
     Settings,
     ToolCall,
     TraceRecorder,
+    load_model_profiles,
+    profile_api_key,
 )
 
 from .agent import CodePilotAgent
@@ -36,6 +39,13 @@ def build_parser() -> argparse.ArgumentParser:
         help="approve the proposed patch (only for local development)",
     )
     parser.add_argument("--max-steps", type=int, default=20)
+    parser.add_argument(
+        "--model",
+        help="model profile name (see MODEL_PROFILES); omit for the MODEL_* defaults",
+    )
+    parser.add_argument(
+        "--list-models", action="store_true", help="print the configured model profiles and exit"
+    )
     parser.add_argument(
         "--trace-file",
         type=Path,
@@ -98,9 +108,32 @@ def copy_demo_fixture() -> Path:
     return target
 
 
-def build_model(settings: Settings, repo: Path, offline: bool):
+def resolve_profile(settings: Settings, name: str | None) -> ModelProfile | None:
+    """Look up a named profile; None means "use the plain MODEL_* settings"."""
+
+    if name is None:
+        return None
+    profiles = load_model_profiles(settings)
+    if name not in profiles:
+        known = ", ".join(sorted(profiles)) or "none configured"
+        raise ValueError(f"unknown model profile {name!r} (available: {known})")
+    return profiles[name]
+
+
+def build_model(settings: Settings, repo: Path, offline: bool, profile: str | None = None):
     if offline:
         return build_offline_model(repo)
+    selected = resolve_profile(settings, profile)
+    if selected is not None:
+        key = profile_api_key(selected)
+        if selected.provider == "deepseek" and not key:
+            raise ValueError(f"model profile {selected.name} needs {selected.api_key_env} to be set")
+        return OpenAICompatibleClient(
+            base_url=selected.base_url,
+            model=selected.model_name,
+            api_key=key,
+            timeout_seconds=selected.timeout_seconds,
+        )
     if not settings.model_base_url or not settings.model_name:
         raise ValueError(
             "real model mode requires MODEL_BASE_URL and MODEL_NAME; use --offline-demo first"
@@ -117,6 +150,11 @@ def build_model(settings: Settings, repo: Path, offline: bool):
 
 def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
+    if args.list_models:
+        profiles = load_model_profiles(Settings.from_env())
+        for profile in profiles.values():
+            print(f"{profile.name}\t{profile.provider}\t{profile.model_name}")
+        return 0
     if args.offline_demo:
         repo = copy_demo_fixture()
         issue = "修复用户注册时邮箱为空导致的异常"
@@ -129,7 +167,7 @@ def main(argv: list[str] | None = None) -> int:
 
     settings = Settings.from_env()
     try:
-        model = build_model(settings, repo, args.offline_demo)
+        model = build_model(settings, repo, args.offline_demo, args.model)
     except ValueError as exc:
         print(f"配置错误: {exc}", file=sys.stderr)
         return 2
@@ -139,7 +177,7 @@ def main(argv: list[str] | None = None) -> int:
         "run.started",
         project="codepilot",
         provider="scripted" if args.offline_demo else settings.model_provider,
-        model="scripted-offline" if args.offline_demo else settings.model_name,
+        model="scripted-offline" if args.offline_demo else (args.model or settings.model_name),
         repo=str(repo),
         issue=issue,
     )
