@@ -1,3 +1,5 @@
+import json
+
 import pytest
 from agent_shared import (
     ModelRequest,
@@ -172,3 +174,111 @@ def test_deepseek_request_uses_compatible_endpoint_and_auth(monkeypatch):
 def test_openai_compatible_client_validates_configuration():
     with pytest.raises(ValueError):
         OpenAICompatibleClient(base_url="", model="demo")
+
+
+class _FakeHttpResponse:
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc) -> None:
+        return None
+
+    def read(self) -> bytes:
+        return json.dumps(self._payload).encode("utf-8")
+
+
+def _http_error(code: int, headers: dict | None = None):
+    import io
+    from email.message import Message
+    from urllib.error import HTTPError
+
+    message = Message()
+    for key, value in (headers or {}).items():
+        message[key] = value
+    return HTTPError("http://model", code, "err", message, io.BytesIO(b"boom"))
+
+
+def _client(sleeps: list, **kwargs) -> OpenAICompatibleClient:
+    return OpenAICompatibleClient(
+        base_url="http://model", model="m", sleep=sleeps.append, **kwargs
+    )
+
+
+_OK = {"choices": [{"message": {"content": "hi"}}]}
+
+
+def test_client_retries_transient_errors_then_succeeds(monkeypatch):
+    outcomes = [_http_error(503), _http_error(429, {"Retry-After": "3"}), _FakeHttpResponse(_OK)]
+
+    def fake_urlopen(*args, **kwargs):
+        outcome = outcomes.pop(0)
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    monkeypatch.setattr("agent_shared.llm.urlopen", fake_urlopen)
+    sleeps: list[float] = []
+
+    response = _client(sleeps).complete(ModelRequest(messages=({"role": "user", "content": "x"},)))
+
+    assert response.content == "hi"
+    assert sleeps == [1.0, 3.0]  # exponential backoff, then Retry-After
+
+
+def test_client_does_not_retry_client_errors(monkeypatch):
+    calls = []
+
+    def fake_urlopen(*args, **kwargs):
+        calls.append(1)
+        raise _http_error(400)
+
+    monkeypatch.setattr("agent_shared.llm.urlopen", fake_urlopen)
+    sleeps: list[float] = []
+
+    with pytest.raises(RuntimeError, match="HTTP 400"):
+        _client(sleeps).complete(ModelRequest(messages=()))
+    assert len(calls) == 1 and sleeps == []
+
+
+def test_client_gives_up_after_max_retries_and_caps_the_delay(monkeypatch):
+    calls = []
+
+    def fake_urlopen(*args, **kwargs):
+        calls.append(1)
+        raise _http_error(503, {"Retry-After": "999"})
+
+    monkeypatch.setattr("agent_shared.llm.urlopen", fake_urlopen)
+    sleeps: list[float] = []
+
+    with pytest.raises(RuntimeError, match="HTTP 503"):
+        _client(sleeps, max_retries=2, max_retry_backoff_seconds=20).complete(
+            ModelRequest(messages=())
+        )
+    assert len(calls) == 3
+    assert sleeps == [20, 20]
+
+
+def test_client_reports_invalid_tool_arguments_instead_of_failing():
+    data = {
+        "choices": [
+            {
+                "message": {
+                    "content": None,
+                    "tool_calls": [
+                        {"id": "c1", "function": {"name": "read_file", "arguments": "{oops"}},
+                        {"id": "c2", "function": {"name": "read_file", "arguments": "[1]"}},
+                        {"id": "c3", "function": {"name": "read_file", "arguments": '{"path": "a"}'}},
+                    ],
+                }
+            }
+        ]
+    }
+
+    calls = OpenAICompatibleClient._decode_response(data).tool_calls
+
+    assert calls[0].parse_error and calls[0].raw_arguments == "{oops"
+    assert calls[1].parse_error and calls[1].arguments == {}
+    assert calls[2].parse_error is None and calls[2].arguments == {"path": "a"}

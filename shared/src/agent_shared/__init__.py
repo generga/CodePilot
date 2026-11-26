@@ -1,6 +1,6 @@
 """Small shared contracts for the portfolio projects."""
 
-from .config import Settings
+from .config import DEFAULT_PROFILE_NAME, ModelProfile, Settings, load_model_profiles, profile_api_key
 from .llm import (
     ModelClient,
     ModelRequest,
@@ -14,6 +14,10 @@ from .tooling import ToolRegistry, ToolResult, ToolSpec
 from .trace import TraceRecorder
 
 __all__ = [
+    "DEFAULT_PROFILE_NAME",
+    "ModelProfile",
+    "load_model_profiles",
+    "profile_api_key",
     "ModelClient",
     "ModelRequest",
     "ModelResponse",
